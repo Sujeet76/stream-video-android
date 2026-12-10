@@ -231,7 +231,17 @@ internal class CallMediaManager(
                         callSettings.audio.speakerDefaultOn
                 }
 
-            speaker.setEnabled(enabled = enableSpeaker)
+            if (enableSpeaker) {
+                // Once the devices are known: a connected headset wins over the speaker default,
+                // as monitorHeadset makes it win when one connects later. Telecom starts a call on
+                // the headset, and a speaker pick here would move it off.
+                microphone.enforceSetup(preferSpeaker = true) {
+                    val headsetConnected = microphone.devices.value.any { it.headsetKind() != null }
+                    speaker.setEnabled(enabled = !headsetConnected)
+                }
+            } else {
+                speaker.setEnabled(enabled = false)
+            }
         }
 
         monitorHeadset()

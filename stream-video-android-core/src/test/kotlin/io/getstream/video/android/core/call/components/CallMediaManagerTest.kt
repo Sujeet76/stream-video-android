@@ -232,6 +232,41 @@ class CallMediaManagerTest {
     }
 
     @Test
+    fun `the video speaker default is not applied over a connected headset`() = runTest(
+        testDispatcher,
+    ) {
+        val bluetooth = mockk<StreamAudioDevice.BluetoothHeadset>(relaxed = true)
+        assertSpeakerDefault(devices = listOf(bluetooth), expectedSpeaker = false)
+    }
+
+    @Test
+    fun `the video speaker default is applied without a headset`() = runTest(testDispatcher) {
+        val earpiece = mockk<StreamAudioDevice.Earpiece>(relaxed = true)
+        assertSpeakerDefault(devices = listOf(earpiece), expectedSpeaker = true)
+    }
+
+    private fun TestScope.assertSpeakerDefault(
+        devices: List<StreamAudioDevice>,
+        expectedSpeaker: Boolean,
+    ) {
+        every { mediaManager.speaker.status } returns MutableStateFlow(DeviceStatus.NotSelected)
+        val microphone = mediaManager.microphone
+        val speaker = mediaManager.speaker
+        every { microphone.devices } returns MutableStateFlow(devices)
+        every { microphone.enforceSetup(any(), any(), any()) } answers {
+            thirdArg<() -> Unit>().invoke()
+        }
+        val settings = mockk<CallSettingsResponse>(relaxed = true)
+        every { settings.video.cameraDefaultOn } returns true
+
+        manager().updateMediaManagerFromSettings(settings)
+        advanceUntilIdle()
+
+        verify { speaker.setEnabled(enabled = expectedSpeaker) }
+        verify(exactly = 0) { speaker.setEnabled(enabled = !expectedSpeaker) }
+    }
+
+    @Test
     fun `monitorHeadset selects a bluetooth headset when available`() = runTest(testDispatcher) {
         val bluetooth = mockk<StreamAudioDevice.BluetoothHeadset>(relaxed = true)
         every { mediaManager.microphone.devices } returns MutableStateFlow(listOf(bluetooth))
