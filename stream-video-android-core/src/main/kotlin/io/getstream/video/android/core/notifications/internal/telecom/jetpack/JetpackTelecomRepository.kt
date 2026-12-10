@@ -20,6 +20,7 @@ import android.Manifest
 import android.net.Uri
 import android.os.Build
 import android.telecom.DisconnectCause
+import android.telecom.VideoProfile
 import androidx.annotation.RequiresApi
 import androidx.annotation.RequiresPermission
 import androidx.core.telecom.CallAttributesCompat
@@ -297,7 +298,7 @@ internal class JetpackTelecomRepository(
         } else {
             CallAttributesCompat.CALL_TYPE_VIDEO_CALL
         }
-        val result = answer(callType)
+        val result = answer(answerArgument(callType, Build.VERSION.SDK_INT))
 
         when (result) {
             is CallControlResult.Success -> {
@@ -366,6 +367,22 @@ internal class JetpackTelecomRepository(
                 errorCode = null,
                 isOnHold = true,
             )
+        }
+    }
+
+    internal companion object {
+        /**
+         * What [CallControlScope.answer] is given for [callType]. From Android 14 core-telecom
+         * hands it to the platform's CallControl, which takes the call type. Below that,
+         * core-telecom 1.0.1 sets it on the Connection as the video state as it is, where
+         * CALL_TYPE_AUDIO_CALL (1) reads as VideoProfile.STATE_TX_ENABLED: Telecom then treats a
+         * voice call as a video call and moves its route to the speaker. There it gets the video
+         * state the call type means.
+         */
+        fun answerArgument(callType: Int, sdkInt: Int): Int = when {
+            sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> callType
+            callType == CallAttributesCompat.CALL_TYPE_VIDEO_CALL -> VideoProfile.STATE_BIDIRECTIONAL
+            else -> VideoProfile.STATE_AUDIO_ONLY
         }
     }
 }

@@ -18,7 +18,7 @@ package io.getstream.video.android.core.notifications.internal.telecom
 
 import android.content.Context
 import android.telecom.DisconnectCause
-import io.getstream.android.video.generated.models.OwnCapability
+import androidx.core.telecom.CallAttributesCompat
 import io.getstream.log.taggedLogger
 import io.getstream.video.android.core.Call
 import io.getstream.video.android.core.StreamVideoClient
@@ -52,13 +52,13 @@ class TelecomCallController(val context: Context) {
     fun onAnswer(call: Call) {
         performAction(call) {
             if (it is TelecomCall.Registered) {
-                it.processAction(TelecomCallAction.Answer(!isVideoCall(call)))
+                // Answered as the type it was registered as. Answering every call the user may
+                // send video on (SendVideo) as video made Telecom treat voice calls as video
+                // calls, whose route falls back to the speaker.
+                val isAudioCall = it.callAttributes.callType == CallAttributesCompat.CALL_TYPE_AUDIO_CALL
+                it.processAction(TelecomCallAction.Answer(isAudioCall))
             }
         }
-    }
-
-    private fun isVideoCall(call: Call): Boolean {
-        return call.hasCapability(OwnCapability.SendVideo) || call.isVideoEnabled()
     }
 
     private fun performAction(call: Call, block: (TelecomCall) -> Unit) {
