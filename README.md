@@ -1,3 +1,20 @@
+# Empathy's fork of Stream Video Android
+
+This fork exists only to ship two fixes to `stream-video-android-core` in the Empathy Android app before Stream
+releases them. Branch `empathy/1.38.0` is Stream's `v1.38.0` tag plus these commits; nothing else changes. The app
+builds the core module from a pinned commit of this branch (`scripts/vendor_stream_video.py` in the app's repository)
+and takes every other Stream artifact from Stream's own repository.
+
+| Fix | What went wrong | Seen |
+|---|---|---|
+| `CallMediaManager.monitorHeadset` selects a headset only when one connects, and falls back only when one disconnects | It selected a connected Bluetooth headset on every emission of the device list. Choosing Speaker makes the list emit again (the headset's name alternates between its product name and "Bluetooth" as SCO stops and starts), so the call went back to the headset about 0.5 s after the user picked Speaker | Samsung SM-E625F, Android 13, two handsfree headsets: Speaker snapped back 3 times in 4; with the fix 12 of 12 route changes held |
+| `StreamVideoClient.endCall` retries once on a new connection after a network failure | A request that timed out on a pooled HTTP/2 connection made `Call.end()` only leave, so the other side saw a participant drop and waited for them instead of seeing the call end | Realme RMX3286 after a five-minute call: `end()` timed out after 5 s while the network was up; the next request, on a new connection, went through about a second later |
+
+Both are still present upstream in v1.39.0. Drop this fork once a Stream release carries equivalent fixes, and never
+open pull requests from it as is: upstream changes go through Stream's own process.
+
+---
+
 # Official Android SDK for [Stream Video](https://getstream.io/video/docs/)
 
 <img src=".readme-assets/Github-Graphic-Android.jpg" alt="Stream Video for Android Header image" style="box-shadow: 0 3px 10px rgb(0 0 0 / 0.2); border-radius: 1rem" />
