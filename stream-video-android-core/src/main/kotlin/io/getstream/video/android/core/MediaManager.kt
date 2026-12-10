@@ -1415,6 +1415,12 @@ class MicrophoneManager(
             }
 
             if (canHandleDeviceSwitch() && !::audioHandler.isInitialized) {
+                logger.i {
+                    "[setup] AudioSwitch routes this call: telecom=" +
+                        "${mediaManager.call.state.jetpackTelecomRepository != null}, " +
+                        "failed=$telecomRoutingFailed, ${mediaManager.call.cid} " +
+                        "(call@${System.identityHashCode(mediaManager.call)})"
+                }
                 audioHandler = AudioSwitchDecorator(
                     AudioSwitchController(
                         context = mediaManager.context,

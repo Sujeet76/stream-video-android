@@ -167,6 +167,11 @@ internal class ServiceLauncher(private val client: StreamVideoClient) {
                     callDisplayName?.takeIf { it.isNotBlank() } ?: DEFAULT_CALL_TEXT
 
                 call.state.jetpackTelecomRepository = jetpackTelecomRepository
+                logger.i {
+                    "[showOutgoingCall] registering ${call.cid} with Telecom (call@${System.identityHashCode(
+                        call,
+                    )})"
+                }
 
                 call.scope.launch(Dispatchers.Default) {
                     launch {
