@@ -22,7 +22,9 @@ import io.getstream.video.android.core.notifications.internal.telecom.jetpack.Te
 import io.getstream.video.android.core.notifications.internal.telecom.jetpack.TelecomCallAction
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.launch
@@ -45,8 +47,8 @@ import kotlin.time.Duration.Companion.seconds
  * pick asks Telecom for that exact endpoint. A pick shows at once; when Telecom does not move
  * to it within [switchTimeout], the selection goes back to Telecom's route.
  *
- * [onRoutes] gets the devices and the selected device on every change. It is called from
- * [scope].
+ * [onRoutes] gets the devices and the selected device on every change, from one coroutine
+ * on [scope].
  */
 internal class TelecomAudioRouter(
     private val scope: CoroutineScope,
@@ -56,26 +58,36 @@ internal class TelecomAudioRouter(
 ) {
     private val logger by taggedLogger("Audio:TelecomRouter")
 
+    /** A pick; compared by identity, so a later pick of the same device is a new request. */
+    private class Request(val device: StreamAudioDevice)
+
+    /** The pick being applied, shown as selected until Telecom moves to it or the switch gives up. */
+    private val requested = MutableStateFlow<Request?>(null)
+
+    private val lock = Any()
     private var routesJob: Job? = null
     private var switchJob: Job? = null
 
-    /** The device picked last, shown as selected until Telecom moves to it or the switch gives up. */
-    @Volatile
-    private var requested: StreamAudioDevice? = null
-
     fun start() {
-        if (routesJob != null) return
-        routesJob = scope.launch {
-            telecomCall.collect { publish(it) }
+        synchronized(lock) {
+            if (routesJob != null) return
+            // The only place routes are published from, so a newer state is never overwritten by
+            // an older one.
+            routesJob = scope.launch {
+                combine(telecomCall, requested) { call, request -> call to request }
+                    .collect { (call, request) -> publish(call, request) }
+            }
         }
     }
 
     fun stop() {
-        routesJob?.cancel()
-        routesJob = null
-        switchJob?.cancel()
-        switchJob = null
-        requested = null
+        synchronized(lock) {
+            routesJob?.cancel()
+            routesJob = null
+            switchJob?.cancel()
+            switchJob = null
+            requested.value = null
+        }
     }
 
     /**
@@ -83,43 +95,51 @@ internal class TelecomAudioRouter(
      * registered with a matching endpoint (a headset that is still connecting).
      */
     fun select(device: StreamAudioDevice) {
-        requested = device
-        publish(telecomCall.value)
-        switchJob?.cancel()
-        switchJob = scope.launch {
-            val call = withTimeoutOrNull(switchTimeout) {
-                telecomCall.mapNotNull { call ->
-                    (call as? TelecomCall.Registered)?.takeIf { it.endpointFor(device) != null }
-                }.first()
-            }
-            if (call == null) {
-                logger.w { "[select] Telecom has no endpoint for $device; keeping its route" }
-            } else {
-                val endpoint = call.endpointFor(device)!!
-                if (call.currentCallEndpoint?.identifier != endpoint.identifier) {
-                    logger.i { "[select] Switching Telecom endpoint to '${endpoint.name}' (type=${endpoint.type})" }
-                    call.processAction(TelecomCallAction.SwitchAudioEndpoint(endpoint.identifier))
-                    val moved = withTimeoutOrNull(switchTimeout) {
-                        telecomCall.first {
-                            (it as? TelecomCall.Registered)?.currentCallEndpoint?.identifier ==
-                                endpoint.identifier
-                        }
-                    }
-                    if (moved == null) {
-                        logger.w { "[select] Telecom did not move to '${endpoint.name}' within $switchTimeout" }
-                    }
-                }
-            }
-            if (requested === device) requested = null
-            publish(telecomCall.value)
+        val request = Request(device)
+        synchronized(lock) {
+            // A switch sent for an earlier pick may still be on its way to Telecom (cancelling the
+            // job does not take it back), so Telecom's current endpoint does not tell whether this
+            // pick still has to be sent: it is sent anyway.
+            val earlierPickPending = switchJob?.isActive == true
+            switchJob?.cancel()
+            requested.value = request
+            switchJob = scope.launch { applySwitch(request, earlierPickPending) }
         }
     }
 
-    private fun publish(call: TelecomCall) {
+    private suspend fun applySwitch(request: Request, earlierPickPending: Boolean) {
+        val device = request.device
+        val call = withTimeoutOrNull(switchTimeout) {
+            telecomCall.mapNotNull { call ->
+                (call as? TelecomCall.Registered)?.takeIf { it.endpointFor(device) != null }
+            }.first()
+        }
+        if (call == null) {
+            logger.w { "[select] Telecom has no endpoint for $device; keeping its route" }
+        } else {
+            val endpoint = call.endpointFor(device)!!
+            if (earlierPickPending || call.currentCallEndpoint?.identifier != endpoint.identifier) {
+                logger.i { "[select] Switching Telecom endpoint to '${endpoint.name}' (type=${endpoint.type})" }
+                call.processAction(TelecomCallAction.SwitchAudioEndpoint(endpoint.identifier))
+                val moved = withTimeoutOrNull(switchTimeout) {
+                    telecomCall.first {
+                        (it as? TelecomCall.Registered)?.currentCallEndpoint?.identifier ==
+                            endpoint.identifier
+                    }
+                }
+                if (moved == null) {
+                    logger.w { "[select] Telecom did not move to '${endpoint.name}' within $switchTimeout" }
+                }
+            }
+        }
+        requested.compareAndSet(request, null)
+    }
+
+    private fun publish(call: TelecomCall, request: Request?) {
         val registered = call as? TelecomCall.Registered
         val devices = registered?.availableCallEndpoints.orEmpty().toStreamAudioDevices()
         val current = registered?.currentCallEndpoint?.toStreamAudioDevice()
-        onRoutes(devices, requested ?: current)
+        onRoutes(devices, request?.device ?: current)
     }
 
     internal companion object {

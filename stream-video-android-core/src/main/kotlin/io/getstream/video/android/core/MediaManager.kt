@@ -691,7 +691,7 @@ class MicrophoneManager(
     // API
     /** Enable the audio, the rtc engine will automatically inform the SFU */
     internal fun enable(fromUser: Boolean = true) {
-        enforceSetup {
+        enforceSetup(needsRoutes = false) {
             if (fromUser) {
                 _status.value = DeviceStatus.Enabled
             }
@@ -700,7 +700,7 @@ class MicrophoneManager(
     }
 
     fun pause(fromUser: Boolean = true) {
-        enforceSetup {
+        enforceSetup(needsRoutes = false) {
             // pause the microphone, and when resuming switched back to the previous state
             priorStatus = _status.value
             disable(fromUser = fromUser)
@@ -708,7 +708,7 @@ class MicrophoneManager(
     }
 
     fun resume(fromUser: Boolean = true) {
-        enforceSetup {
+        enforceSetup(needsRoutes = false) {
             priorStatus?.let {
                 if (it == DeviceStatus.Enabled) {
                     enable(fromUser = fromUser)
@@ -720,7 +720,7 @@ class MicrophoneManager(
     /** Disable the audio track. Audio is still captured, but not send.
      * This allows for the "you are muted" toast to indicate you are talking while muted */
     fun disable(fromUser: Boolean = true) {
-        enforceSetup {
+        enforceSetup(needsRoutes = false) {
             if (fromUser) {
                 _status.value = DeviceStatus.Disabled
             }
@@ -1369,7 +1369,15 @@ class MicrophoneManager(
     fun canHandleDeviceSwitch() = audioUsageProvider.invoke() != AudioAttributes.USAGE_MEDIA
 
     // Internal logic
-    internal fun setup(preferSpeaker: Boolean = false, onAudioDevicesUpdate: (() -> Unit)? = null) {
+    /**
+     * [needsRoutes]: false for an action that does not read or change the route (the microphone
+     * on and off), which then runs without waiting for Telecom's first routes.
+     */
+    internal fun setup(
+        preferSpeaker: Boolean = false,
+        needsRoutes: Boolean = true,
+        onAudioDevicesUpdate: (() -> Unit)? = null,
+    ) {
         synchronized(this) {
             var capturedOnAudioDevicesUpdate = onAudioDevicesUpdate
 
@@ -1382,7 +1390,11 @@ class MicrophoneManager(
 
             if (telecomRouter != null) {
                 // Waiting for Telecom's first routes; run once they are known.
-                capturedOnAudioDevicesUpdate?.let(pendingTelecomSetupActions::add)
+                if (needsRoutes) {
+                    capturedOnAudioDevicesUpdate?.let(pendingTelecomSetupActions::add)
+                } else {
+                    capturedOnAudioDevicesUpdate?.invoke()
+                }
                 return
             }
 
@@ -1396,8 +1408,9 @@ class MicrophoneManager(
 
             if (canHandleDeviceSwitch() && !::audioHandler.isInitialized &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                startTelecomRouting(preferSpeaker, capturedOnAudioDevicesUpdate)
+                startTelecomRouting(preferSpeaker, capturedOnAudioDevicesUpdate.takeIf { needsRoutes })
             ) {
+                if (!needsRoutes) capturedOnAudioDevicesUpdate?.invoke()
                 return
             }
 
@@ -1502,17 +1515,25 @@ class MicrophoneManager(
             // A router this call no longer uses (fallen back, or cleaned up) says nothing.
             if (telecomRouter !== router) return
             logger.i { "[telecomRoutes] selected $selected, available devices are $devices" }
-            _devices.value = devices
+            // The selection first: monitorHeadset reads it when the list changes.
             _selectedDevice.value = selected
-            if (devices.isEmpty() || setupCompleted.get()) return
+            _devices.value = devices
+            // Complete only once Telecom has told both: its endpoints and its current one arrive
+            // separately.
+            if (devices.isEmpty() || selected == null || setupCompleted.get()) return
             setupCompleted.set(true)
             pendingTelecomSetupActions.toList().also { pendingTelecomSetupActions.clear() }
         }
         actions.forEach { it() }
     }
 
-    internal fun enforceSetup(preferSpeaker: Boolean = false, actual: () -> Unit) = setup(
+    internal fun enforceSetup(
+        preferSpeaker: Boolean = false,
+        needsRoutes: Boolean = true,
+        actual: () -> Unit,
+    ) = setup(
         preferSpeaker,
+        needsRoutes = needsRoutes,
         onAudioDevicesUpdate = actual,
     )
 

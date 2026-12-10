@@ -45,8 +45,8 @@ class SpeakerManagerTest {
         val deviceSlot = slot<StreamAudioDevice>()
 
         // Set up enforceSetup to execute the lambda immediately
-        every { microphoneManager.enforceSetup(any(), any()) } answers {
-            secondArg<() -> Unit>().invoke()
+        every { microphoneManager.enforceSetup(any(), any(), any()) } answers {
+            thirdArg<() -> Unit>().invoke()
         }
         every { microphoneManager.devices.value } returns devices
         every { microphoneManager.selectedDevice.value } returns earpieceDevice
@@ -56,7 +56,7 @@ class SpeakerManagerTest {
         speakerManager.setSpeakerPhone(true)
 
         // Then
-        verify { microphoneManager.enforceSetup(preferSpeaker = true, any()) }
+        verify { microphoneManager.enforceSetup(preferSpeaker = true, any(), any()) }
         assertEquals(speakerDevice, deviceSlot.captured)
         assertEquals(earpieceDevice, speakerManager.selectedBeforeSpeaker)
         assertEquals(true, speakerManager.speakerPhoneEnabled.value)
@@ -79,8 +79,8 @@ class SpeakerManagerTest {
         val devices = listOf(speakerDevice, earpieceDevice)
 
         // Set up enforceSetup to execute the lambda immediately
-        every { microphoneManager.enforceSetup(any(), any()) } answers {
-            secondArg<() -> Unit>().invoke()
+        every { microphoneManager.enforceSetup(any(), any(), any()) } answers {
+            thirdArg<() -> Unit>().invoke()
         }
         every { microphoneManager.devices.value } returns devices
         every { microphoneManager.selectedDevice.value } returns speakerDevice
@@ -90,7 +90,7 @@ class SpeakerManagerTest {
         speakerManager.setSpeakerPhone(false)
 
         // Then
-        verify { microphoneManager.enforceSetup(preferSpeaker = false, any()) }
+        verify { microphoneManager.enforceSetup(preferSpeaker = false, any(), any()) }
         assertEquals(earpieceDevice, deviceSlot.captured)
         assertEquals(false, speakerManager.speakerPhoneEnabled.value)
     }
@@ -112,8 +112,8 @@ class SpeakerManagerTest {
         val deviceSlot = slot<StreamAudioDevice>()
 
         // Set up enforceSetup to execute the lambda immediately
-        every { microphoneManager.enforceSetup(any(), any()) } answers {
-            secondArg<() -> Unit>().invoke()
+        every { microphoneManager.enforceSetup(any(), any(), any()) } answers {
+            thirdArg<() -> Unit>().invoke()
         }
         every { microphoneManager.devices.value } returns devices
         every { microphoneManager.selectedDevice.value } returns speakerDevice
@@ -123,7 +123,7 @@ class SpeakerManagerTest {
         speakerManager.setSpeakerPhone(false)
 
         // Then
-        verify { microphoneManager.enforceSetup(preferSpeaker = false, any()) }
+        verify { microphoneManager.enforceSetup(preferSpeaker = false, any(), any()) }
         assertEquals(earpieceDevice, deviceSlot.captured)
         assertEquals(false, speakerManager.speakerPhoneEnabled.value)
     }
@@ -140,8 +140,8 @@ class SpeakerManagerTest {
         speakerManager.selectedBeforeSpeaker = null
 
         val deviceSlot = slot<StreamAudioDevice>()
-        every { microphoneManager.enforceSetup(any(), any()) } answers {
-            secondArg<() -> Unit>().invoke()
+        every { microphoneManager.enforceSetup(any(), any(), any()) } answers {
+            thirdArg<() -> Unit>().invoke()
         }
         every { microphoneManager.devices.value } returns listOf(first, active, speaker)
         every { microphoneManager.selectedDevice.value } returns active
@@ -168,8 +168,8 @@ class SpeakerManagerTest {
         val deviceSlot = slot<StreamAudioDevice>()
 
         // Set up enforceSetup to execute the lambda immediately
-        every { microphoneManager.enforceSetup(any(), any()) } answers {
-            secondArg<() -> Unit>().invoke()
+        every { microphoneManager.enforceSetup(any(), any(), any()) } answers {
+            thirdArg<() -> Unit>().invoke()
         }
         every { microphoneManager.devices.value } returns devices
         every { microphoneManager.selectedDevice.value } returns speakerDevice
@@ -179,7 +179,7 @@ class SpeakerManagerTest {
         speakerManager.setSpeakerPhone(false, wiredHeadsetDevice)
 
         // Then
-        verify { microphoneManager.enforceSetup(preferSpeaker = false, any()) }
+        verify { microphoneManager.enforceSetup(preferSpeaker = false, any(), any()) }
         assertEquals(wiredHeadsetDevice, deviceSlot.captured)
         assertEquals(false, speakerManager.speakerPhoneEnabled.value)
     }
@@ -204,8 +204,8 @@ class SpeakerManagerTest {
         val deviceSlot = slot<StreamAudioDevice>()
 
         // Set up enforceSetup to execute the lambda immediately
-        every { microphoneManager.enforceSetup(any(), any()) } answers {
-            secondArg<() -> Unit>().invoke()
+        every { microphoneManager.enforceSetup(any(), any(), any()) } answers {
+            thirdArg<() -> Unit>().invoke()
         }
         every { microphoneManager.devices.value } returns devices
         every { microphoneManager.selectedDevice.value } returns speakerDevice1
@@ -215,7 +215,7 @@ class SpeakerManagerTest {
         speakerManager.setSpeakerPhone(false)
 
         // Then
-        verify { microphoneManager.enforceSetup(preferSpeaker = false, any()) }
+        verify { microphoneManager.enforceSetup(preferSpeaker = false, any(), any()) }
         // Since we only have speakers available, verify we selected the first one
         verify { microphoneManager.select(any()) } // Verify the select method was called
         assertEquals(false, speakerManager.speakerPhoneEnabled.value)

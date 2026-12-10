@@ -80,9 +80,10 @@ class TelecomAudioRouterTest {
 
         val stormDevice = devices.first { it.name == "STORMCALL3+" }
         router.select(stormDevice)
-
-        assertEquals(stormDevice, selected)
         runCurrent()
+
+        // Shown before Telecom moves.
+        assertEquals(stormDevice, selected)
         assertEquals(
             TelecomCallAction.SwitchAudioEndpoint(storm.identifier),
             actions.tryReceive().getOrNull(),
@@ -92,6 +93,32 @@ class TelecomAudioRouterTest {
         runCurrent()
         assertEquals(stormDevice, selected)
         assertNull(actions.tryReceive().getOrNull())
+    }
+
+    @Test
+    fun `a pick of the current route is still sent while an earlier pick is on its way`() = runTest {
+        val call =
+            MutableStateFlow<TelecomCall>(registered(current = storm, speaker, earpiece, storm))
+        val router = router(call)
+        router.start()
+        runCurrent()
+
+        // The speaker is sent; Telecom has not moved yet when the headset is picked back.
+        router.select(devices.first { it is StreamAudioDevice.Speakerphone })
+        runCurrent()
+        assertEquals(
+            TelecomCallAction.SwitchAudioEndpoint(speaker.identifier),
+            actions.tryReceive().getOrNull(),
+        )
+        val headset = devices.first { it.name == "STORMCALL3+" }
+        router.select(headset)
+        runCurrent()
+
+        assertEquals(
+            TelecomCallAction.SwitchAudioEndpoint(storm.identifier),
+            actions.tryReceive().getOrNull(),
+        )
+        assertEquals(headset, selected)
     }
 
     @Test
