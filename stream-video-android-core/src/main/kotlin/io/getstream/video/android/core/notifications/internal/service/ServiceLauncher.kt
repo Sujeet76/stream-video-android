@@ -36,7 +36,6 @@ import android.annotation.SuppressLint
 import android.app.Notification
 import android.os.Bundle
 import androidx.core.content.ContextCompat
-import androidx.core.net.toUri
 import io.getstream.log.taggedLogger
 import io.getstream.video.android.core.Call
 import io.getstream.video.android.core.StreamVideoClient
@@ -50,6 +49,7 @@ import io.getstream.video.android.core.notifications.internal.telecom.TelecomHel
 import io.getstream.video.android.core.notifications.internal.telecom.TelecomPermissions
 import io.getstream.video.android.core.notifications.internal.telecom.jetpack.TelecomCall
 import io.getstream.video.android.core.notifications.internal.telecom.jetpack.TelecomCallAction
+import io.getstream.video.android.core.notifications.internal.telecom.telecomAddress
 import io.getstream.video.android.core.utils.isAndroid17OrHigher
 import io.getstream.video.android.model.StreamCallId
 import kotlinx.coroutines.Dispatchers
@@ -162,7 +162,7 @@ internal class ServiceLauncher(private val client: StreamVideoClient) {
                 val jetpackTelecomRepository = jetpackTelecomRepositoryProvider.get(callId)
 
                 val appSchema = client.telecomConfig?.schema
-                val addressUri = "$appSchema:${callId.id}".toUri()
+                val addressUri = telecomAddress(appSchema)
                 val formattedCallDisplayName =
                     callDisplayName?.takeIf { it.isNotBlank() } ?: DEFAULT_CALL_TEXT
 

@@ -19,7 +19,6 @@ package io.getstream.video.android.core.notifications.internal.service.incomingc
 import android.annotation.SuppressLint
 import android.content.Context
 import androidx.core.app.NotificationManagerCompat
-import androidx.core.net.toUri
 import io.getstream.log.taggedLogger
 import io.getstream.video.android.core.Call
 import io.getstream.video.android.core.IncomingRingtoneOwner
@@ -37,6 +36,7 @@ import io.getstream.video.android.core.notifications.internal.service.StartServi
 import io.getstream.video.android.core.notifications.internal.service.models.ServiceRoute
 import io.getstream.video.android.core.notifications.internal.telecom.TelecomHelper
 import io.getstream.video.android.core.notifications.internal.telecom.TelecomPermissions
+import io.getstream.video.android.core.notifications.internal.telecom.telecomAddress
 import io.getstream.video.android.core.utils.safeCallWithResult
 import io.getstream.video.android.model.StreamCallId
 import kotlinx.coroutines.launch
@@ -81,7 +81,7 @@ internal class PreAndroid17IncomingCallCoordinator(
             ?: jetpackTelecomRepositoryProvider.get(request.callId).also {
                 call.state.jetpackTelecomRepository = it
             }
-        val addressUri = "${client.telecomConfig?.schema}:${request.callId.id}".toUri()
+        val addressUri = telecomAddress(client.telecomConfig?.schema)
         val formattedCallDisplayName = request.callDisplayName
             ?.takeIf { it.isNotBlank() }
             ?: DEFAULT_CALL_TEXT

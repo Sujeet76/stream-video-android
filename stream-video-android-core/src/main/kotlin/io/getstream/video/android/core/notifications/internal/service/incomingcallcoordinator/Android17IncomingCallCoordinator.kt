@@ -24,7 +24,6 @@ import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
-import androidx.core.net.toUri
 import io.getstream.log.taggedLogger
 import io.getstream.video.android.core.Call
 import io.getstream.video.android.core.IncomingRingtoneOwner
@@ -46,6 +45,7 @@ import io.getstream.video.android.core.notifications.internal.telecom.TelecomCal
 import io.getstream.video.android.core.notifications.internal.telecom.TelecomHelper
 import io.getstream.video.android.core.notifications.internal.telecom.TelecomPermissions
 import io.getstream.video.android.core.notifications.internal.telecom.jetpack.JetpackTelecomRepository
+import io.getstream.video.android.core.notifications.internal.telecom.telecomAddress
 import io.getstream.video.android.model.StreamCallId
 import kotlinx.coroutines.launch
 
@@ -90,7 +90,7 @@ internal class Android17IncomingCallCoordinator(
         val call = client.call(request.callId.type, request.callId.id)
         call.state.updateServiceRoute(ServiceRoute.TELECOM)
         val repository = initTelecomRepository(call, request)
-        val address = "${client.telecomConfig?.schema}:${request.callId.id}".toUri()
+        val address = telecomAddress(client.telecomConfig?.schema)
         val displayName = request.callDisplayName?.takeIf(String::isNotBlank) ?: DEFAULT_CALL_TEXT
 
         call.scope.launch {
