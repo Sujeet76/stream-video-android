@@ -49,6 +49,7 @@ import io.getstream.video.android.core.audio.AudioSwitchDecorator
 import io.getstream.video.android.core.audio.StreamAudioDevice
 import io.getstream.video.android.core.audio.StreamAudioDevice.Companion.fromAudio
 import io.getstream.video.android.core.audio.StreamAudioDevice.Companion.toAudioDevice
+import io.getstream.video.android.core.audio.TelecomAudioRouter
 import io.getstream.video.android.core.audio.UsbAudioInputDevice
 import io.getstream.video.android.core.audio.UsbAudioInputDevice.Companion.isUsbInputDevice
 import io.getstream.video.android.core.call.video.FilterVideoProcessor
@@ -202,15 +203,22 @@ class SpeakerManager(
                 microphoneManager.select(speaker)
             } else {
                 _speakerPhoneEnabled.value = false
+                // A route that is not the speaker stays: with several headsets of a kind (Telecom
+                // lists each Bluetooth headset), the first in the list is not the one in use.
+                val currentNonSpeaker = selectedDevice.value?.takeIf {
+                    it !is StreamAudioDevice.Speakerphone && devices.contains(it)
+                }
                 // swap back to the old one
                 val defaultFallbackFromType = defaultFallback?.let {
-                    devices.filterIsInstance(defaultFallback::class.java)
-                }?.firstOrNull()
+                    currentNonSpeaker?.takeIf { current -> defaultFallback::class.java.isInstance(current) }
+                        ?: devices.filterIsInstance(defaultFallback::class.java).firstOrNull()
+                }
 
                 val firstNonSpeaker = devices.firstOrNull { it !is StreamAudioDevice.Speakerphone }
 
                 val fallback: StreamAudioDevice? = when {
                     defaultFallbackFromType != null -> defaultFallbackFromType
+                    currentNonSpeaker != null -> currentNonSpeaker
                     selectedBeforeSpeaker != null &&
                         selectedBeforeSpeaker !is StreamAudioDevice.Speakerphone &&
                         devices.contains(selectedBeforeSpeaker) -> selectedBeforeSpeaker
@@ -563,6 +571,9 @@ class MicrophoneManager(
 ) {
     private companion object {
         val TELECOM_ENDPOINT_WAIT_TIMEOUT = 2.seconds
+
+        /** How long setup waits for a Telecom call's first routes before falling back to AudioSwitch. */
+        val TELECOM_ROUTES_WAIT_TIMEOUT = 3.seconds
     }
 
     // Internal data
@@ -572,6 +583,18 @@ class MicrophoneManager(
 
     private var setupCompleted = AtomicBoolean(false)
     private val telecomEndpointSwitchCoordinator = TelecomEndpointSwitchCoordinator()
+
+    /**
+     * Set while Telecom routes this call's audio and AudioSwitch is not running (see
+     * [TelecomAudioRouter]). Guarded by `this`.
+     */
+    private var telecomRouter: TelecomAudioRouter? = null
+
+    /** Telecom gave no routes in time for this call: AudioSwitch routes it instead. Guarded by `this`. */
+    private var telecomRoutingFailed = false
+
+    /** Setup actions waiting for Telecom's first routes. Guarded by `this`. */
+    private val pendingTelecomSetupActions = mutableListOf<() -> Unit>()
     internal var audioManager: AudioManager? = null
     internal var priorStatus: DeviceStatus? = null
 
@@ -721,6 +744,32 @@ class MicrophoneManager(
      */
     fun select(device: StreamAudioDevice?) {
         logger.i { "[select] selecting device $device" }
+        val router = synchronized(this) { telecomRouter }
+        if (router != null) {
+            // Telecom alone routes this call: the pick goes to Telecom and nowhere else.
+            if (device == null) {
+                logger.w { "[select] no device to select; Telecom keeps its route" }
+                return
+            }
+            router.select(device)
+        } else {
+            selectWithAudioSwitch(device)
+        }
+
+        if (device !is StreamAudioDevice.Speakerphone && mediaManager.speaker.isEnabled.value == true) {
+            mediaManager.speaker._status.value = DeviceStatus.Disabled
+        }
+
+        if (device is StreamAudioDevice.Speakerphone) {
+            mediaManager.speaker._status.value = DeviceStatus.Enabled
+        }
+
+        if (device !is StreamAudioDevice.BluetoothHeadset && device !is StreamAudioDevice.WiredHeadset) {
+            nonHeadsetFallbackDevice = device
+        }
+    }
+
+    private fun selectWithAudioSwitch(device: StreamAudioDevice?) {
         ifAudioHandlerInitialized { it.selectDevice(device?.toAudioDevice()) }
 
         // For Telecom-managed calls (e.g. audio calls registered as CALL_TYPE_AUDIO_CALL),
@@ -737,18 +786,6 @@ class MicrophoneManager(
             null
         }
         pendingEndpointWaitJob?.start()
-
-        if (device !is StreamAudioDevice.Speakerphone && mediaManager.speaker.isEnabled.value == true) {
-            mediaManager.speaker._status.value = DeviceStatus.Disabled
-        }
-
-        if (device is StreamAudioDevice.Speakerphone) {
-            mediaManager.speaker._status.value = DeviceStatus.Enabled
-        }
-
-        if (device !is StreamAudioDevice.BluetoothHeadset && device !is StreamAudioDevice.WiredHeadset) {
-            nonHeadsetFallbackDevice = device
-        }
     }
 
     /**
@@ -1315,6 +1352,12 @@ class MicrophoneManager(
 
     fun cleanup() {
         telecomEndpointSwitchCoordinator.cancel()
+        synchronized(this) {
+            telecomRouter?.stop()
+            telecomRouter = null
+            telecomRoutingFailed = false
+            pendingTelecomSetupActions.clear()
+        }
         ifAudioHandlerInitialized { it.stop() }
         cleanupUsbDeviceDetection()
         // Dropped with the call that captured it, so a value remembered from a call that ended in
@@ -1337,12 +1380,25 @@ class MicrophoneManager(
                 return
             }
 
+            if (telecomRouter != null) {
+                // Waiting for Telecom's first routes; run once they are known.
+                capturedOnAudioDevicesUpdate?.let(pendingTelecomSetupActions::add)
+                return
+            }
+
             audioManager = mediaManager.context.getSystemService()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 audioManager?.allowedCapturePolicy = AudioAttributes.ALLOW_CAPTURE_BY_ALL
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 setupUsbDeviceDetection()
+            }
+
+            if (canHandleDeviceSwitch() && !::audioHandler.isInitialized &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                startTelecomRouting(preferSpeaker, capturedOnAudioDevicesUpdate)
+            ) {
+                return
             }
 
             if (canHandleDeviceSwitch() && !::audioHandler.isInitialized) {
@@ -1391,6 +1447,68 @@ class MicrophoneManager(
                 capturedOnAudioDevicesUpdate?.invoke()
             }
         }
+    }
+
+    /**
+     * Routes the call through Telecom alone when it is registered with Telecom (see
+     * [TelecomAudioRouter]); AudioSwitch is not started. Setup completes with Telecom's first
+     * routes. When they do not come within [TELECOM_ROUTES_WAIT_TIMEOUT] (registration failed),
+     * AudioSwitch routes the call as it does without Telecom.
+     *
+     * Called with the lock held. Returns false when the call is not handed to Telecom.
+     */
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun startTelecomRouting(
+        preferSpeaker: Boolean,
+        onAudioDevicesUpdate: (() -> Unit)?,
+    ): Boolean {
+        if (telecomRoutingFailed) return false
+        val telecomRepository = mediaManager.call.state.jetpackTelecomRepository ?: return false
+
+        logger.i { "[setup] Telecom routes this call; AudioSwitch is not started" }
+        lateinit var router: TelecomAudioRouter
+        router = TelecomAudioRouter(
+            scope = mediaManager.scope,
+            telecomCall = telecomRepository.currentCall,
+            onRoutes = { devices, selected -> onTelecomRoutes(router, devices, selected) },
+        )
+        telecomRouter = router
+        onAudioDevicesUpdate?.let(pendingTelecomSetupActions::add)
+        router.start()
+
+        mediaManager.scope.launch {
+            delay(TELECOM_ROUTES_WAIT_TIMEOUT)
+            val actions = synchronized(this@MicrophoneManager) {
+                if (telecomRouter !== router || setupCompleted.get()) return@launch
+                logger.w {
+                    "[setup] Telecom gave no routes in $TELECOM_ROUTES_WAIT_TIMEOUT; AudioSwitch routes the call"
+                }
+                router.stop()
+                telecomRouter = null
+                telecomRoutingFailed = true
+                pendingTelecomSetupActions.toList().also { pendingTelecomSetupActions.clear() }
+            }
+            setup(preferSpeaker) { actions.forEach { it() } }
+        }
+        return true
+    }
+
+    private fun onTelecomRoutes(
+        router: TelecomAudioRouter,
+        devices: List<StreamAudioDevice>,
+        selected: StreamAudioDevice?,
+    ) {
+        val actions = synchronized(this) {
+            // A router this call no longer uses (fallen back, or cleaned up) says nothing.
+            if (telecomRouter !== router) return
+            logger.i { "[telecomRoutes] selected $selected, available devices are $devices" }
+            _devices.value = devices
+            _selectedDevice.value = selected
+            if (devices.isEmpty() || setupCompleted.get()) return
+            setupCompleted.set(true)
+            pendingTelecomSetupActions.toList().also { pendingTelecomSetupActions.clear() }
+        }
+        actions.forEach { it() }
     }
 
     internal fun enforceSetup(preferSpeaker: Boolean = false, actual: () -> Unit) = setup(

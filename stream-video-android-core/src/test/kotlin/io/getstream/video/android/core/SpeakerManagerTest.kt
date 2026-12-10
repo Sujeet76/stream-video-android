@@ -129,6 +129,30 @@ class SpeakerManagerTest {
     }
 
     @Test
+    fun `setSpeakerPhone to false keeps the headset in use rather than the first listed`() = runTest {
+        val mediaManager = mockk<MediaManagerImpl>(relaxed = true)
+        val microphoneManager = mockk<MicrophoneManager>(relaxed = true)
+        val speakerManager = SpeakerManager(mediaManager, microphoneManager)
+
+        val first = StreamAudioDevice.BluetoothHeadset("STORMCALL3+", mockk<AudioDevice>())
+        val active = StreamAudioDevice.BluetoothHeadset("Rockerz 512", mockk<AudioDevice>())
+        val speaker = StreamAudioDevice.Speakerphone("Speakerphone", mockk<AudioDevice>())
+        speakerManager.selectedBeforeSpeaker = null
+
+        val deviceSlot = slot<StreamAudioDevice>()
+        every { microphoneManager.enforceSetup(any(), any()) } answers {
+            secondArg<() -> Unit>().invoke()
+        }
+        every { microphoneManager.devices.value } returns listOf(first, active, speaker)
+        every { microphoneManager.selectedDevice.value } returns active
+        every { microphoneManager.select(capture(deviceSlot)) } answers { Unit }
+
+        speakerManager.setSpeakerPhone(false)
+
+        assertEquals(active, deviceSlot.captured)
+    }
+
+    @Test
     fun `setSpeakerPhone to false with specific fallback device uses that device`() = runTest {
         // Given
         val mediaManager = mockk<MediaManagerImpl>(relaxed = true)

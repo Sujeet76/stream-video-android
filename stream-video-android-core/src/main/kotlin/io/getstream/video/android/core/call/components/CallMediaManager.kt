@@ -282,13 +282,25 @@ internal class CallMediaManager(
             val bluetoothHeadset =
                 availableDevices.find { it is StreamAudioDevice.BluetoothHeadset }
             val wiredHeadset = availableDevices.find { it is StreamAudioDevice.WiredHeadset }
+            // With several headsets of a kind (Telecom lists each Bluetooth headset), the one the
+            // route is already on stays: Telecom picks the headset that is active.
+            val selected = microphone.selectedDevice.value?.takeIf { it in availableDevices }
 
             if (added.isNotEmpty()) {
                 // Bluetooth first, as before, when both kinds arrive together.
-                val headset = if (HeadsetKind.Bluetooth in added) bluetoothHeadset else wiredHeadset
+                val kind = if (HeadsetKind.Bluetooth in added) HeadsetKind.Bluetooth else HeadsetKind.Wired
+                if (selected?.headsetKind() == kind) {
+                    logger.d { "[monitorHeadset] headset connected, already on $selected" }
+                    return@onEach
+                }
+                val headset = if (kind == HeadsetKind.Bluetooth) bluetoothHeadset else wiredHeadset
                 logger.d { "[monitorHeadset] headset connected, selecting $headset" }
                 headset?.let(microphone::select)
             } else if (bluetoothHeadset != null || wiredHeadset != null) {
+                if (selected?.headsetKind() != null) {
+                    logger.d { "[monitorHeadset] a headset left, staying on $selected" }
+                    return@onEach
+                }
                 val remaining = bluetoothHeadset ?: wiredHeadset
                 logger.d { "[monitorHeadset] a headset left, selecting the remaining $remaining" }
                 remaining?.let(microphone::select)

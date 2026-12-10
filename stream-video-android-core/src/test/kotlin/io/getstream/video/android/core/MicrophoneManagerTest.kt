@@ -57,6 +57,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.webrtc.AudioTrack
 import stream.video.sfu.models.AudioBitrateProfile
@@ -278,6 +279,93 @@ class MicrophoneManagerTest {
         microphoneManager.select(earpiece)
 
         assertEquals(earpiece, microphoneManager.nonHeadsetFallbackDevice)
+    }
+
+    @Test
+    fun `setup hands a Telecom call to Telecom and runs its actions once Telecom lists routes`() = runTest {
+        val currentCall = MutableStateFlow<TelecomCall>(TelecomCall.None)
+        val microphoneManager = telecomRoutedMicrophone(currentCall, backgroundScope)
+        var ran = 0
+
+        microphoneManager.setup { ran++ }
+        microphoneManager.setup { ran++ }
+        runCurrent()
+        assertEquals(0, ran)
+
+        val earpiece = mockTelecomEndpoint(CallEndpointCompat.TYPE_EARPIECE, uuid(1), "Earpiece")
+        val speaker = mockTelecomEndpoint(CallEndpointCompat.TYPE_SPEAKER, uuid(2), "Speaker")
+        val headset =
+            mockTelecomEndpoint(CallEndpointCompat.TYPE_BLUETOOTH, uuid(3), "Airdopes 141")
+        currentCall.value = registeredTelecomCall(earpiece, listOf(earpiece, speaker, headset))
+        runCurrent()
+
+        assertEquals(2, ran)
+        assertEquals(
+            listOf("Airdopes 141", "Earpiece", "Speakerphone"),
+            microphoneManager.devices.value.map { it.name },
+        )
+        assertEquals("Earpiece", microphoneManager.selectedDevice.value?.name)
+        // AudioSwitch was never started: there is nothing to set the audio mode on.
+        assertFalse(microphoneManager.setCommunicationAudioModeEnabled(false))
+
+        microphoneManager.setup { ran++ }
+        assertEquals(3, ran)
+    }
+
+    @Test
+    fun `select on a Telecom-routed call asks Telecom for that exact headset`() = runTest {
+        val earpiece = mockTelecomEndpoint(CallEndpointCompat.TYPE_EARPIECE, uuid(1), "Earpiece")
+        val storm = mockTelecomEndpoint(CallEndpointCompat.TYPE_BLUETOOTH, uuid(2), "STORMCALL3+")
+        val airdopes =
+            mockTelecomEndpoint(CallEndpointCompat.TYPE_BLUETOOTH, uuid(3), "Airdopes 141")
+        val telecomCall = registeredTelecomCall(storm, listOf(earpiece, storm, airdopes))
+        val microphoneManager =
+            telecomRoutedMicrophone(MutableStateFlow(telecomCall), backgroundScope)
+        microphoneManager.setup()
+        runCurrent()
+
+        val pick = microphoneManager.devices.value.first { it.name == "Airdopes 141" }
+        microphoneManager.select(pick)
+        runCurrent()
+
+        assertEquals(pick, microphoneManager.selectedDevice.value)
+        assertEquals(
+            TelecomCallAction.SwitchAudioEndpoint(airdopes.identifier),
+            telecomCall.actionSource.tryReceive().getOrNull(),
+        )
+        assertNull(telecomCall.actionSource.tryReceive().getOrNull())
+    }
+
+    @Test
+    fun `a Telecom call that never lists routes falls back to AudioSwitch`() = runTest {
+        val currentCall = MutableStateFlow<TelecomCall>(TelecomCall.None)
+        val microphoneManager = telecomRoutedMicrophone(currentCall, backgroundScope)
+        microphoneManager.setup()
+        runCurrent()
+
+        advanceTimeBy(3_001)
+        runCurrent()
+        val earpiece = mockTelecomEndpoint(CallEndpointCompat.TYPE_EARPIECE, uuid(1), "Earpiece")
+        currentCall.value = registeredTelecomCall(earpiece, listOf(earpiece))
+        runCurrent()
+
+        // Telecom no longer feeds the device list.
+        assertTrue(microphoneManager.devices.value.isEmpty())
+    }
+
+    @Test
+    fun `cleanup stops following Telecom`() = runTest {
+        val currentCall = MutableStateFlow<TelecomCall>(TelecomCall.None)
+        val microphoneManager = telecomRoutedMicrophone(currentCall, backgroundScope)
+        microphoneManager.setup()
+        runCurrent()
+
+        microphoneManager.cleanup()
+        val earpiece = mockTelecomEndpoint(CallEndpointCompat.TYPE_EARPIECE, uuid(1), "Earpiece")
+        currentCall.value = registeredTelecomCall(earpiece, listOf(earpiece))
+        runCurrent()
+
+        assertTrue(microphoneManager.devices.value.isEmpty())
     }
 
     @Test
@@ -1147,6 +1235,17 @@ class MicrophoneManagerTest {
             if (scope != null) every { it.scope } returns scope
         }
     }
+
+    private fun telecomRoutedMicrophone(
+        currentCall: MutableStateFlow<TelecomCall>,
+        scope: CoroutineScope,
+    ): MicrophoneManager {
+        val mediaManager = mockMediaManagerWithTelecom(currentCall, scope)
+        every { mediaManager.context } returns RuntimeEnvironment.getApplication()
+        return MicrophoneManager(mediaManager, audioUsage, audioUsageProvider)
+    }
+
+    private fun uuid(id: Int) = ParcelUuid.fromString("00000000-0000-0000-0000-%012d".format(id))
 
     private fun mockSpeakerManager(
         isEnabled: Boolean,

@@ -64,7 +64,10 @@ class CallMediaManagerTest {
         sessionManager = mockk(relaxed = true)
         mediaManager = mockk(relaxed = true)
         every { sessionManager.session } returns MutableStateFlow(null)
+        every { mediaManager.microphone.selectedDevice } returns selectedDevice
     }
+
+    private val selectedDevice = MutableStateFlow<StreamAudioDevice?>(null)
 
     private fun manager() = CallMediaManager(
         type = "default",
@@ -306,6 +309,43 @@ class CallMediaManagerTest {
         advanceUntilIdle()
 
         verify { mediaManager.microphone.select(earpiece) }
+    }
+
+    @Test
+    fun `monitorHeadset stays on the headset Telecom chose when several are listed`() = runTest(
+        testDispatcher,
+    ) {
+        val first = mockk<StreamAudioDevice.BluetoothHeadset>(relaxed = true)
+        val active = mockk<StreamAudioDevice.BluetoothHeadset>(relaxed = true)
+        selectedDevice.value = active
+        every { mediaManager.microphone.devices } returns MutableStateFlow(listOf(first, active))
+        val microphone = mediaManager.microphone
+
+        manager().updateMediaManagerFromSettings(mockk(relaxed = true))
+        advanceUntilIdle()
+
+        verify(exactly = 0) { microphone.select(any()) }
+    }
+
+    @Test
+    fun `monitorHeadset stays on a headset still listed when another one leaves`() = runTest(
+        testDispatcher,
+    ) {
+        val wired = mockk<StreamAudioDevice.WiredHeadset>(relaxed = true)
+        val bluetooth = mockk<StreamAudioDevice.BluetoothHeadset>(relaxed = true)
+        val devices = MutableStateFlow<List<StreamAudioDevice>>(listOf(bluetooth, wired))
+        every { mediaManager.microphone.devices } returns devices
+        val microphone = mediaManager.microphone
+
+        manager().updateMediaManagerFromSettings(mockk(relaxed = true))
+        advanceUntilIdle()
+        verify(exactly = 1) { microphone.select(bluetooth) }
+
+        selectedDevice.value = wired
+        devices.value = listOf(wired)
+        advanceUntilIdle()
+
+        verify(exactly = 0) { microphone.select(wired) }
     }
 
     @Test

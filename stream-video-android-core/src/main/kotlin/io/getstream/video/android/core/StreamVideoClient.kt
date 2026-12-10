@@ -1027,7 +1027,9 @@ internal class StreamVideoClient internal constructor(
     suspend fun endCall(type: String, id: String): Result<Unit> {
         val first: Result<Unit> = apiCall { coordinatorConnectionModule.api.endCall(type, id) }
         if (first !is Failure || !first.value.isNetworkFailure()) return first
-        logger.w { "[endCall] failed on the network (${first.value.message}); retrying on a new connection" }
+        logger.w {
+            "[endCall] failed on the network (${first.value.message}); retrying on a new connection"
+        }
         coordinatorConnectionModule.http.connectionPool.evictAll()
         return apiCall { coordinatorConnectionModule.api.endCall(type, id) }
     }
