@@ -1013,9 +1013,27 @@ internal class StreamVideoClient internal constructor(
             )
         }
 
+    /**
+     * Ends the call for everyone. A request that fails on the network (a timeout included) is
+     * sent once more on a new connection before giving up: Call.end() leaves right after this,
+     * and when the end never reaches the server the other side only sees a participant leave
+     * and waits for it to come back.
+     *
+     * Seen on a phone after a five-minute call: the request timed out on its pooled HTTP/2
+     * connection while the network was up, and the next request, made on a new connection,
+     * went through about a second later. Closing the idle pooled connections makes sure the
+     * retry does not take the same one again.
+     */
     suspend fun endCall(type: String, id: String): Result<Unit> {
+        val first: Result<Unit> = apiCall { coordinatorConnectionModule.api.endCall(type, id) }
+        if (first !is Failure || !first.value.isNetworkFailure()) return first
+        logger.w { "[endCall] failed on the network (${first.value.message}); retrying on a new connection" }
+        coordinatorConnectionModule.http.connectionPool.evictAll()
         return apiCall { coordinatorConnectionModule.api.endCall(type, id) }
     }
+
+    private fun Error.isNetworkFailure(): Boolean =
+        this is Error.ThrowableError && cause is IOException
 
     suspend fun goLive(
         type: String,

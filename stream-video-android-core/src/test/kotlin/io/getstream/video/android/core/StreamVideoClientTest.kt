@@ -296,6 +296,44 @@ class StreamVideoClientTest {
     // so the backend silently associates the request with the wrong identity.
     // apiCall must block until the guest setup is done. AND-1202.
     @Test
+    fun `endCall retries once on a new connection after a network failure`() = runTest {
+        val api = mockk<ProductvideoApi>()
+        val pool = spyk(okhttp3.ConnectionPool())
+        val http = mockk<OkHttpClient> { every { connectionPool } returns pool }
+        val coordinator = client.coordinatorConnectionModule
+        every { coordinator.api } returns api
+        every { coordinator.http } returns http
+        var attempts = 0
+        coEvery { api.endCall("default", "123") } answers {
+            attempts++
+            if (attempts == 1) throw InterruptedIOException("timeout") else mockk(relaxed = true)
+        }
+
+        val result = client.endCall("default", "123")
+
+        assertTrue(result is io.getstream.result.Result.Success)
+        assertEquals(2, attempts)
+        verify(exactly = 1) { pool.evictAll() }
+    }
+
+    @Test
+    fun `endCall does not retry a refusal from the server`() = runTest {
+        val api = mockk<ProductvideoApi>()
+        val coordinator = client.coordinatorConnectionModule
+        every { coordinator.api } returns api
+        var attempts = 0
+        coEvery { api.endCall("default", "123") } answers {
+            attempts++
+            throw IllegalStateException("not a network failure")
+        }
+
+        val result = client.endCall("default", "123")
+
+        assertTrue(result is io.getstream.result.Result.Failure)
+        assertEquals(1, attempts)
+    }
+
+    @Test
     fun `apiCall waits for guestUserJob to complete before invoking the block`() = runTest {
         val guestJob = CompletableDeferred<Unit>()
         client::class.java.getDeclaredField("guestUserJob").apply {
