@@ -255,32 +255,59 @@ internal class CallMediaManager(
         }
     }
 
+    /**
+     * Follows headsets being plugged in and out: a headset that appears is selected, and when
+     * the last one goes the device chosen before it is restored.
+     *
+     * Only a change in which kinds of headset are present counts. The device list is emitted
+     * again for other reasons, notably when the user picks another route: a connected Bluetooth
+     * headset's name flips between its product name and "Bluetooth" as SCO starts and stops,
+     * which makes a new list. Selecting the headset on every emission pulled the audio back to
+     * it moments after the user chose the speaker or the earpiece.
+     */
     private fun monitorHeadset() {
         val microphone = mediaManager.microphone
+        var previousHeadsets = emptySet<HeadsetKind>()
         microphone.devices.onEach { availableDevices ->
+            val headsets = availableDevices.mapNotNull { it.headsetKind() }.toSet()
+            val added = headsets - previousHeadsets
+            val removed = previousHeadsets - headsets
+            previousHeadsets = headsets
             logger.d {
-                "[monitorHeadset] new available devices, prev selected: ${microphone.nonHeadsetFallbackDevice}"
+                "[monitorHeadset] headsets added: $added, removed: $removed, " +
+                    "prev selected: ${microphone.nonHeadsetFallbackDevice}"
             }
+            if (added.isEmpty() && removed.isEmpty()) return@onEach
 
             val bluetoothHeadset =
                 availableDevices.find { it is StreamAudioDevice.BluetoothHeadset }
             val wiredHeadset = availableDevices.find { it is StreamAudioDevice.WiredHeadset }
 
-            if (bluetoothHeadset != null) {
-                logger.d { "[monitorHeadset] BT headset selected" }
-                microphone.select(bluetoothHeadset)
-            } else if (wiredHeadset != null) {
-                logger.d { "[monitorHeadset] wired headset found" }
-                microphone.select(wiredHeadset)
+            if (added.isNotEmpty()) {
+                // Bluetooth first, as before, when both kinds arrive together.
+                val headset = if (HeadsetKind.Bluetooth in added) bluetoothHeadset else wiredHeadset
+                logger.d { "[monitorHeadset] headset connected, selecting $headset" }
+                headset?.let(microphone::select)
+            } else if (bluetoothHeadset != null || wiredHeadset != null) {
+                val remaining = bluetoothHeadset ?: wiredHeadset
+                logger.d { "[monitorHeadset] a headset left, selecting the remaining $remaining" }
+                remaining?.let(microphone::select)
             } else {
-                logger.d { "[monitorHeadset] no headset found" }
-
+                logger.d { "[monitorHeadset] no headset left" }
                 microphone.nonHeadsetFallbackDevice?.let { deviceBeforeHeadset ->
                     logger.d { "[monitorHeadset] before device selected" }
                     microphone.select(deviceBeforeHeadset)
                 }
             }
         }.launchIn(scope)
+    }
+
+    private enum class HeadsetKind { Bluetooth, Wired }
+
+    private fun StreamAudioDevice.headsetKind(): HeadsetKind? = when (this) {
+        is StreamAudioDevice.BluetoothHeadset -> HeadsetKind.Bluetooth
+        is StreamAudioDevice.WiredHeadset -> HeadsetKind.Wired
+        else -> null
     }
 
     fun startScreenSharing(

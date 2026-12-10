@@ -253,6 +253,62 @@ class CallMediaManagerTest {
     }
 
     @Test
+    fun `monitorHeadset keeps the user's route when a connected headset is listed again`() = runTest(
+        testDispatcher,
+    ) {
+        val bluetooth = mockk<StreamAudioDevice.BluetoothHeadset>(relaxed = true)
+        val renamed = mockk<StreamAudioDevice.BluetoothHeadset>(relaxed = true)
+        val speaker = mockk<StreamAudioDevice.Speakerphone>(relaxed = true)
+        val devices = MutableStateFlow<List<StreamAudioDevice>>(listOf(bluetooth, speaker))
+        every { mediaManager.microphone.devices } returns devices
+
+        val microphone = mediaManager.microphone
+        manager().updateMediaManagerFromSettings(mockk(relaxed = true))
+        advanceUntilIdle()
+        verify(exactly = 1) { microphone.select(bluetooth) }
+
+        // The user picks the speaker; SCO stops and the headset is listed under another name.
+        devices.value = listOf(renamed, speaker)
+        advanceUntilIdle()
+
+        verify(exactly = 0) { microphone.select(renamed) }
+        verify(exactly = 1) { microphone.select(any()) }
+    }
+
+    @Test
+    fun `monitorHeadset selects a headset plugged in during the call`() = runTest(testDispatcher) {
+        val wired = mockk<StreamAudioDevice.WiredHeadset>(relaxed = true)
+        val speaker = mockk<StreamAudioDevice.Speakerphone>(relaxed = true)
+        val devices = MutableStateFlow<List<StreamAudioDevice>>(listOf(speaker))
+        every { mediaManager.microphone.devices } returns devices
+
+        manager().updateMediaManagerFromSettings(mockk(relaxed = true))
+        advanceUntilIdle()
+        devices.value = listOf(speaker, wired)
+        advanceUntilIdle()
+
+        verify { mediaManager.microphone.select(wired) }
+    }
+
+    @Test
+    fun `monitorHeadset restores the earlier device when the last headset leaves`() = runTest(
+        testDispatcher,
+    ) {
+        val bluetooth = mockk<StreamAudioDevice.BluetoothHeadset>(relaxed = true)
+        val earpiece = mockk<StreamAudioDevice.Earpiece>(relaxed = true)
+        val devices = MutableStateFlow<List<StreamAudioDevice>>(listOf(bluetooth, earpiece))
+        every { mediaManager.microphone.devices } returns devices
+        every { mediaManager.microphone.nonHeadsetFallbackDevice } returns earpiece
+
+        manager().updateMediaManagerFromSettings(mockk(relaxed = true))
+        advanceUntilIdle()
+        devices.value = listOf(earpiece)
+        advanceUntilIdle()
+
+        verify { mediaManager.microphone.select(earpiece) }
+    }
+
+    @Test
     fun `a factory built later applies the state the call already asked for`() {
         val processor = mockk<ManagedAudioProcessingFactory>(relaxed = true)
         every { clientImpl.audioProcessing } returns processor
