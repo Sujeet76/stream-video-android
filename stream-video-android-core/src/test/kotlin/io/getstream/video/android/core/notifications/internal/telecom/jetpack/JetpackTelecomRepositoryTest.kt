@@ -42,6 +42,7 @@ import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 @RunWith(RobolectricTestRunner::class)
@@ -155,6 +156,103 @@ class JetpackTelecomRepositoryTest {
         verify { onException(failure) }
         assertTrue(repository.currentCall.value is TelecomCall.None)
     }
+
+    @Test
+    fun `a registration retried from onException is not cleared by the failed one ending`() =
+        runTest {
+            // Goal: Android 17's fallback marks and starts a second registration from the first
+            // one's onException; the first one ending must not reset the second one's state.
+            // Method: fail once, mark the retry in onException, then run it as the launched
+            // coroutine would, after the failed registerCall has returned.
+            val callControlScope = registeredCallControlScope()
+            coEvery {
+                callsManager.addCall(any(), any(), any(), any(), any(), any())
+            } throws IllegalStateException("Telecom rejected call") coAndThen {
+                arg<CallControlScope.() -> Unit>(5).invoke(callControlScope)
+            }
+            assertFalse(repository.registering.value)
+            repository.markRegistrationPending()
+
+            repository.registerCall(
+                "Caller",
+                Uri.parse("stream:call-id"),
+                true,
+                false,
+                onRegistered = { error("Registration must not succeed") },
+                onException = {
+                    // The failed call's state is already cleared when the retry starts.
+                    assertTrue(repository.currentCall.value is TelecomCall.None)
+                    repository.markRegistrationPending()
+                },
+            )
+
+            // The first registration is over; the retry is still pending.
+            assertTrue(repository.registering.value)
+            assertTrue(repository.currentCall.value is TelecomCall.None)
+
+            var registeredSeen = false
+            repository.registerCall(
+                "Caller",
+                Uri.parse("stream:call-id"),
+                true,
+                false,
+                onRegistered = {
+                    registeredSeen = repository.currentCall.value is TelecomCall.Registered &&
+                        repository.registering.value
+                },
+                onException = { throw AssertionError("Unexpected registration failure", it) },
+            )
+
+            assertTrue(registeredSeen)
+            assertFalse(repository.registering.value)
+        }
+
+    @Test
+    fun `a second registerCall during a call leaves the first one's state alone`() = runTest {
+        // Goal: the early return for "already registered" releases only its own count. Method:
+        // call registerCall again from inside the first call's Telecom scope.
+        val callControlScope = registeredCallControlScope()
+        var stateAfterSecond: Pair<Boolean, Boolean>? = null
+        coEvery {
+            callsManager.addCall(any(), any(), any(), any(), any(), any())
+        } coAnswers {
+            arg<CallControlScope.() -> Unit>(5).invoke(callControlScope)
+            repository.registerCall("Caller", Uri.parse("stream:call-id"), true, false)
+            stateAfterSecond =
+                (repository.currentCall.value is TelecomCall.Registered) to
+                repository.registering.value
+        }
+        repository.markRegistrationPending()
+
+        repository.registerCall("Caller", Uri.parse("stream:call-id"), true, false)
+
+        assertEquals(true to true, stateAfterSecond)
+        assertFalse(repository.registering.value)
+        assertTrue(repository.currentCall.value is TelecomCall.None)
+    }
+
+    @Test
+    fun `a failed registration with no retry is no longer registering`() = runTest {
+        coEvery {
+            callsManager.addCall(any(), any(), any(), any(), any(), any())
+        } throws IllegalStateException("Telecom rejected call")
+        repository.markRegistrationPending()
+        assertTrue(repository.registering.value)
+
+        repository.registerCall("Caller", Uri.parse("stream:call-id"), true, false)
+
+        assertFalse(repository.registering.value)
+        assertTrue(repository.currentCall.value is TelecomCall.None)
+    }
+
+    private fun registeredCallControlScope(): CallControlScope =
+        mockk<CallControlScope>(relaxed = true) {
+            every { coroutineContext } returns EmptyCoroutineContext
+            every { getCallId() } returns ParcelUuid(UUID.randomUUID())
+            every { currentCallEndpoint } returns emptyFlow()
+            every { availableEndpoints } returns emptyFlow()
+            every { isMuted } returns emptyFlow()
+        }
 
     @Test
     fun `registerCall rethrows coroutine cancellation without reporting failure`() = runTest {

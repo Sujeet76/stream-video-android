@@ -51,21 +51,65 @@ internal class JetpackTelecomRepository(
     private val _currentCall: MutableStateFlow<TelecomCall> = MutableStateFlow(TelecomCall.None)
     val currentCall = _currentCall.asStateFlow()
 
+    private val registrationLock = Any()
+
+    /** Registrations marked pending or running in [registerCall]. Guarded by [registrationLock]. */
+    private var registrationCount = 0
+
+    /**
+     * How many of [registrationCount] are marks no [registerCall] has picked up yet. Guarded by
+     * [registrationLock].
+     */
+    private var registrationMarkCount = 0
+
     private val _registering = MutableStateFlow(false)
 
     /**
-     * True while a registration is in flight: from [markRegistrationPending] or [registerCall]
-     * until the call is [TelecomCall.Registered] or Telecom refused it. Audio setup reads it to
-     * tell a registration still to land from one that failed (MicrophoneManager.setup).
+     * True from [markRegistrationPending] (or the start of [registerCall]) until that
+     * [registerCall] is over: while the registration is in flight, while the call is
+     * [TelecomCall.Registered], and through a failed registration's `onException`, which can
+     * start another registration. So [currentCall] is `None` with this false only for a call
+     * Telecom does not have and is not about to get: audio setup reads the pair to tell a
+     * registration still to land from one that failed or ended (MicrophoneManager.setup).
+     *
+     * Counted, not a flag: a retry started from `onException` overlaps the registration that
+     * failed, and the first one ending must not clear the second one's state.
      */
     val registering: StateFlow<Boolean> = _registering.asStateFlow()
 
     /**
      * Marks a registration about to start, before the coroutine that runs [registerCall] is
-     * dispatched, so audio setup in that gap waits for it instead of starting AudioSwitch.
+     * dispatched, so audio setup in that gap waits for it instead of starting AudioSwitch. Call
+     * it once for each [registerCall] that follows, before the call can see this repository.
      */
     fun markRegistrationPending() {
-        _registering.value = true
+        synchronized(registrationLock) {
+            registrationMarkCount++
+            registrationCount++
+            _registering.value = true
+        }
+    }
+
+    /** A [registerCall] starts: it takes over a mark made for it, or counts itself. */
+    private fun claimRegistration() {
+        synchronized(registrationLock) {
+            if (registrationMarkCount > 0) {
+                registrationMarkCount--
+            } else {
+                registrationCount++
+            }
+            check(registrationCount > registrationMarkCount) { "The claim is not counted" }
+            _registering.value = true
+        }
+    }
+
+    /** A [registerCall] is over. */
+    private fun releaseRegistration() {
+        synchronized(registrationLock) {
+            check(registrationCount > registrationMarkCount) { "Released more than was claimed" }
+            registrationCount--
+            _registering.value = registrationCount > 0
+        }
     }
 
     /**
@@ -99,12 +143,39 @@ internal class JetpackTelecomRepository(
         onException: (Exception) -> Unit,
     ) {
         logger.d { "[registerCall]" }
+        claimRegistration()
+        try {
+            val failure =
+                addCallToTelecom(displayName, address, isIncoming, isVideoCall, onRegistered)
+            if (failure != null) {
+                logger.e(failure) { "[registerCall] exception: ${failure.message}" }
+                // After the failed call's state is cleared, and still counted as registering: a
+                // registration started from here is not undone by this one ending.
+                onException(failure)
+            }
+        } finally {
+            releaseRegistration()
+        }
+    }
+
+    /**
+     * Adds the call to Telecom and suspends while Telecom has it. Returns the failure when Telecom
+     * refused it, null when the call ran and ended (or another call is registered).
+     */
+    @RequiresPermission(Manifest.permission.MANAGE_OWN_CALLS)
+    @RequiresApi(Build.VERSION_CODES.O)
+    private suspend fun addCallToTelecom(
+        displayName: String,
+        address: Uri,
+        isIncoming: Boolean,
+        isVideoCall: Boolean,
+        onRegistered: () -> Unit,
+    ): Exception? {
         // For simplicity we don't support multiple calls
         if (_currentCall.value is TelecomCall.Registered) {
             logger.e { "[registerCall] There cannot be more than one call at the same time." }
-            return
+            return null
         }
-        _registering.value = true
 
         // Create the call attributes
         val attributes = CallAttributesCompat(
@@ -158,7 +229,6 @@ internal class JetpackTelecomRepository(
                     availableCallEndpoints = emptyList(),
                     actionSource = actionSource,
                 )
-                _registering.value = false
                 logger.d { "[registerCall] _currentCall set to Registered" }
                 onRegistered()
                 launch {
@@ -183,15 +253,14 @@ internal class JetpackTelecomRepository(
                     }
                 }
             }
+            return null
         } catch (ex: CancellationException) {
             throw ex
         } catch (ex: Exception) {
-            onException(ex)
-            logger.e(ex) { "[registerCall] exception: ${ex.message}" }
+            return ex
         } finally {
             logger.d { "[registerCall] finally" }
             _currentCall.value = TelecomCall.None
-            _registering.value = false
         }
     }
 

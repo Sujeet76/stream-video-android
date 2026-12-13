@@ -78,14 +78,15 @@ internal class PreAndroid17IncomingCallCoordinator(
 
         updateIncomingCallNotification(request, notification)
         val jetpackTelecomRepository = call.state.jetpackTelecomRepository
-            ?: jetpackTelecomRepositoryProvider.get(request.callId).also {
-                call.state.jetpackTelecomRepository = it
-            }
+            ?: jetpackTelecomRepositoryProvider.get(request.callId)
+        // Pending before the call can see the repository: audio setup reading it in between
+        // would take the call for unregistered and start AudioSwitch.
+        jetpackTelecomRepository.markRegistrationPending()
+        call.state.jetpackTelecomRepository = jetpackTelecomRepository
         val addressUri = telecomAddress(client.telecomConfig?.schema)
         val formattedCallDisplayName = request.callDisplayName
             ?.takeIf { it.isNotBlank() }
             ?: DEFAULT_CALL_TEXT
-        jetpackTelecomRepository.markRegistrationPending()
         call.scope.launch {
             jetpackTelecomRepository.registerCall(
                 displayName = formattedCallDisplayName,

@@ -594,16 +594,24 @@ class MicrophoneManager(
     private var telecomRoutingFailed = false
 
     /**
-     * Set while setup waits for the call's Telecom registration to land or fail, with neither
-     * Telecom nor AudioSwitch routing yet. Guarded by `this`.
-     */
-    private var awaitingTelecomRegistration = false
-
-    /**
      * Follows the call's Telecom registration until routing is settled: while it is in flight, or
      * until Telecom lists its first routes. Guarded by `this`.
      */
     private var telecomWatch: Job? = null
+
+    /**
+     * True while setup waits for the call's Telecom registration to land or fail, with neither
+     * Telecom nor AudioSwitch routing yet. Called with the lock held.
+     */
+    private val awaitingTelecomRegistration: Boolean
+        get() = telecomWatch != null && telecomRouter == null
+
+    /**
+     * The call is being left ([stopRoutingSetup]): routing that has not started stays off until
+     * [cleanup]. Leaving disconnects the call from Telecom, which must not read as Telecom
+     * dropping it and start AudioSwitch for a call that is ending. Guarded by `this`.
+     */
+    private var leaving = false
 
     /** Setup actions waiting for Telecom's first routes. Guarded by `this`. */
     private val pendingTelecomSetupActions = mutableListOf<() -> Unit>()
@@ -702,8 +710,10 @@ class MicrophoneManager(
 
     // API
     /** Enable the audio, the rtc engine will automatically inform the SFU */
-    internal fun enable(fromUser: Boolean = true) {
-        enforceSetup(needsRoutes = false) {
+    internal fun enable(fromUser: Boolean = true) = enable(fromUser, startsRouting = true)
+
+    private fun enable(fromUser: Boolean, startsRouting: Boolean) {
+        enforceSetup(needsRoutes = false, startsRouting = startsRouting) {
             if (fromUser) {
                 _status.value = DeviceStatus.Enabled
             }
@@ -723,7 +733,8 @@ class MicrophoneManager(
         enforceSetup(needsRoutes = false, startsRouting = false) {
             priorStatus?.let {
                 if (it == DeviceStatus.Enabled) {
-                    enable(fromUser = fromUser)
+                    // Like pause: on a call whose routing never started, only the state changes.
+                    enable(fromUser = fromUser, startsRouting = false)
                 }
             }
         }
@@ -1369,8 +1380,8 @@ class MicrophoneManager(
             telecomRouter = null
             telecomWatch?.cancel()
             telecomWatch = null
-            awaitingTelecomRegistration = false
             telecomRoutingFailed = false
+            leaving = false
             pendingTelecomSetupActions.clear()
         }
         ifAudioHandlerInitialized { it.stop() }
@@ -1381,6 +1392,19 @@ class MicrophoneManager(
         setupCompleted.set(false)
     }
 
+    /**
+     * Called when the call is being left, before it is detached from Telecom. Setup still waiting
+     * for the Telecom registration or for Telecom's first routes stops following Telecom, and no
+     * routing starts from here on; routing already running is stopped by [cleanup].
+     */
+    internal fun stopRoutingSetup() {
+        synchronized(this) {
+            leaving = true
+            telecomWatch?.cancel()
+            telecomWatch = null
+        }
+    }
+
     fun canHandleDeviceSwitch() = audioUsageProvider.invoke() != AudioAttributes.USAGE_MEDIA
 
     // Internal logic
@@ -1388,8 +1412,8 @@ class MicrophoneManager(
      * [needsRoutes]: false for an action that does not read or change the route (the microphone
      * on and off), which then runs without waiting for Telecom's first routes.
      *
-     * [startsRouting]: false for an action that turns something off (mute, pause). On a call whose
-     * routing never started it only runs the action: leaving a call that never joined (a declined
+     * [startsRouting]: false for an action that turns something off or back on (mute, pause,
+     * resume). On a call whose routing never started it only runs the action: leaving a call that never joined (a declined
      * ring, a call ended before it was answered) disables the microphone, and that must not start
      * AudioSwitch or Telecom routing for it.
      */
@@ -1416,6 +1440,12 @@ class MicrophoneManager(
                 } else {
                     capturedOnAudioDevicesUpdate?.invoke()
                 }
+                return
+            }
+
+            if (leaving) {
+                // No routing starts for a call that is being left; there are no routes to wait for.
+                if (!needsRoutes) capturedOnAudioDevicesUpdate?.invoke()
                 return
             }
 
@@ -1514,10 +1544,11 @@ class MicrophoneManager(
     ): Boolean {
         if (telecomRoutingFailed) return false
         val telecomRepository = mediaManager.call.state.jetpackTelecomRepository ?: return false
-        val routing = telecomRoutingFor(
-            telecomRepository.currentCall.value,
-            telecomRepository.registering.value,
-        )
+        // `registering` first: it is true from before the registration starts until after the
+        // call is back to None, so a registration landing or ending between the two reads is
+        // seen as in flight (Wait) or as the call, never as "not registered".
+        val registering = telecomRepository.registering.value
+        val routing = telecomRoutingFor(telecomRepository.currentCall.value, registering)
         logger.i { "[setup] Telecom registration says $routing for ${mediaManager.call.cid}" }
         when (routing) {
             TelecomRouting.AudioSwitch -> return false
@@ -1534,24 +1565,36 @@ class MicrophoneManager(
         telecomRepository: JetpackTelecomRepository,
         preferSpeaker: Boolean,
     ) {
-        awaitingTelecomRegistration = true
         watchTelecom { watch ->
             val routing = telecomRepository.routingUpdates().first { it != TelecomRouting.Wait }
-            val actions = synchronized(this@MicrophoneManager) {
+            synchronized(this@MicrophoneManager) {
+                // Not the current watch: the call was left or cleaned up meanwhile.
                 if (telecomWatch !== watch) return@watchTelecom
-                awaitingTelecomRegistration = false
                 telecomWatch = null
                 if (routing == TelecomRouting.Telecom) {
                     // The waiting actions now wait for Telecom's first routes.
                     routeThroughTelecom(telecomRepository, preferSpeaker)
-                    return@watchTelecom
+                } else {
+                    logger.w { "[setup] Telecom registration failed; AudioSwitch routes the call" }
+                    fallBackToAudioSwitch(preferSpeaker)
                 }
-                logger.w { "[setup] Telecom registration failed; AudioSwitch routes the call" }
-                telecomRoutingFailed = true
-                pendingTelecomSetupActions.toList().also { pendingTelecomSetupActions.clear() }
             }
-            setup(preferSpeaker) { actions.forEach { it() } }
         }
+    }
+
+    /**
+     * Telecom will not route this call: starts AudioSwitch and hands it the waiting setup actions.
+     * Called with the lock held, and AudioSwitch starts under it, so a [cleanup] or
+     * [stopRoutingSetup] comes either before (the caller's watch is no longer current) or after
+     * (it stops the AudioSwitch started here), never in between.
+     */
+    private fun fallBackToAudioSwitch(preferSpeaker: Boolean) {
+        check(telecomRouter == null) { "Telecom still routes the call" }
+        check(!leaving) { "A call being left starts no routing" }
+        telecomRoutingFailed = true
+        val actions =
+            pendingTelecomSetupActions.toList().also { pendingTelecomSetupActions.clear() }
+        setup(preferSpeaker) { actions.forEach { it() } }
     }
 
     /** Called with the lock held. */
@@ -1575,16 +1618,16 @@ class MicrophoneManager(
         // routed by Telecom, and starting AudioSwitch next to it would make two owners.
         watchTelecom { watch ->
             telecomRepository.routingUpdates().first { it == TelecomRouting.AudioSwitch }
-            val actions = synchronized(this@MicrophoneManager) {
+            synchronized(this@MicrophoneManager) {
+                // Not the current watch: the call was left or cleaned up meanwhile, and leaving
+                // is what took the call from Telecom.
                 if (telecomWatch !== watch || telecomRouter !== router) return@watchTelecom
                 logger.w { "[setup] Telecom dropped the call before listing routes; AudioSwitch routes it" }
                 router.stop()
                 telecomRouter = null
                 telecomWatch = null
-                telecomRoutingFailed = true
-                pendingTelecomSetupActions.toList().also { pendingTelecomSetupActions.clear() }
+                fallBackToAudioSwitch(preferSpeaker)
             }
-            setup(preferSpeaker) { actions.forEach { it() } }
         }
     }
 

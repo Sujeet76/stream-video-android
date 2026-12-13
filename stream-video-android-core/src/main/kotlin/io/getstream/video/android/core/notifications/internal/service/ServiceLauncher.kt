@@ -166,8 +166,10 @@ internal class ServiceLauncher(private val client: StreamVideoClient) {
                 val formattedCallDisplayName =
                     callDisplayName?.takeIf { it.isNotBlank() } ?: DEFAULT_CALL_TEXT
 
-                call.state.jetpackTelecomRepository = jetpackTelecomRepository
+                // Pending before the call can see the repository: audio setup reading it in
+                // between would take the call for unregistered and start AudioSwitch.
                 jetpackTelecomRepository.markRegistrationPending()
+                call.state.jetpackTelecomRepository = jetpackTelecomRepository
                 logger.i {
                     "[showOutgoingCall] registering ${call.cid} with Telecom (call@${System.identityHashCode(
                         call,

@@ -457,6 +457,9 @@ internal class CallMediaManager(
         stopScreenSharing()
         mediaManager.camera.disable()
         mediaManager.microphone.disable()
+        // Leaving takes the call from Telecom next; audio setup must not answer that with
+        // AudioSwitch.
+        mediaManager.microphone.stopRoutingSetup()
     }
 
     fun cleanup() {
