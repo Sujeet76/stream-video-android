@@ -34,6 +34,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.consumeAsFlow
 import kotlinx.coroutines.flow.update
@@ -49,6 +50,23 @@ internal class JetpackTelecomRepository(
     // Keeps track of the current TelecomCall state
     private val _currentCall: MutableStateFlow<TelecomCall> = MutableStateFlow(TelecomCall.None)
     val currentCall = _currentCall.asStateFlow()
+
+    private val _registering = MutableStateFlow(false)
+
+    /**
+     * True while a registration is in flight: from [markRegistrationPending] or [registerCall]
+     * until the call is [TelecomCall.Registered] or Telecom refused it. Audio setup reads it to
+     * tell a registration still to land from one that failed (MicrophoneManager.setup).
+     */
+    val registering: StateFlow<Boolean> = _registering.asStateFlow()
+
+    /**
+     * Marks a registration about to start, before the coroutine that runs [registerCall] is
+     * dispatched, so audio setup in that gap waits for it instead of starting AudioSwitch.
+     */
+    fun markRegistrationPending() {
+        _registering.value = true
+    }
 
     /**
      * Register a new call with the provided attributes.
@@ -86,6 +104,7 @@ internal class JetpackTelecomRepository(
             logger.e { "[registerCall] There cannot be more than one call at the same time." }
             return
         }
+        _registering.value = true
 
         // Create the call attributes
         val attributes = CallAttributesCompat(
@@ -139,6 +158,7 @@ internal class JetpackTelecomRepository(
                     availableCallEndpoints = emptyList(),
                     actionSource = actionSource,
                 )
+                _registering.value = false
                 logger.d { "[registerCall] _currentCall set to Registered" }
                 onRegistered()
                 launch {
@@ -171,6 +191,7 @@ internal class JetpackTelecomRepository(
         } finally {
             logger.d { "[registerCall] finally" }
             _currentCall.value = TelecomCall.None
+            _registering.value = false
         }
     }
 

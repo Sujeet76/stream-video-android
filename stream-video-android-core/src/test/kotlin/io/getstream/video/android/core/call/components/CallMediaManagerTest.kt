@@ -253,8 +253,8 @@ class CallMediaManagerTest {
         val microphone = mediaManager.microphone
         val speaker = mediaManager.speaker
         every { microphone.devices } returns MutableStateFlow(devices)
-        every { microphone.enforceSetup(any(), any(), any()) } answers {
-            thirdArg<() -> Unit>().invoke()
+        every { microphone.enforceSetup(any(), any(), any(), any()) } answers {
+            arg<() -> Unit>(3).invoke()
         }
         val settings = mockk<CallSettingsResponse>(relaxed = true)
         every { settings.video.cameraDefaultOn } returns true

@@ -93,6 +93,7 @@ internal class Android17IncomingCallCoordinator(
         val address = telecomAddress(client.telecomConfig?.schema)
         val displayName = request.callDisplayName?.takeIf(String::isNotBlank) ?: DEFAULT_CALL_TEXT
 
+        repository.markRegistrationPending()
         call.scope.launch {
             repository.registerCall(
                 displayName = displayName,

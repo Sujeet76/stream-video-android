@@ -91,6 +91,7 @@ class Android17IncomingCallCoordinatorTest {
         every { anyConstructed<CallRejectionObserver>().observe() } just runs
         every { anyConstructed<CallServiceEventObserver>().observe(any(), any()) } just runs
         callScope = TestScope(StandardTestDispatcher())
+        every { repository.markRegistrationPending() } just runs
         every { telecomPermissions.canUseTelecom(any(), context) } returns true
         every { telecomHelper.canUseJetpackTelecom() } returns true
         every {

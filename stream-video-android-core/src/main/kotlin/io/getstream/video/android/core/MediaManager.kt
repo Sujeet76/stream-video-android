@@ -56,6 +56,7 @@ import io.getstream.video.android.core.call.video.FilterVideoProcessor
 import io.getstream.video.android.core.camera.CameraCharacteristicsValidator
 import io.getstream.video.android.core.camera.DefaultCameraCharacteristicsValidator
 import io.getstream.video.android.core.dispatchers.DispatcherProvider
+import io.getstream.video.android.core.notifications.internal.telecom.jetpack.JetpackTelecomRepository
 import io.getstream.video.android.core.notifications.internal.telecom.jetpack.TelecomCall
 import io.getstream.video.android.core.notifications.internal.telecom.jetpack.TelecomCallAction
 import io.getstream.video.android.core.screenshare.StreamScreenShareService
@@ -71,8 +72,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.launch
@@ -571,9 +574,6 @@ class MicrophoneManager(
 ) {
     private companion object {
         val TELECOM_ENDPOINT_WAIT_TIMEOUT = 2.seconds
-
-        /** How long setup waits for a Telecom call's first routes before falling back to AudioSwitch. */
-        val TELECOM_ROUTES_WAIT_TIMEOUT = 3.seconds
     }
 
     // Internal data
@@ -590,8 +590,20 @@ class MicrophoneManager(
      */
     private var telecomRouter: TelecomAudioRouter? = null
 
-    /** Telecom gave no routes in time for this call: AudioSwitch routes it instead. Guarded by `this`. */
+    /** Telecom will not route this call: AudioSwitch routes it instead. Guarded by `this`. */
     private var telecomRoutingFailed = false
+
+    /**
+     * Set while setup waits for the call's Telecom registration to land or fail, with neither
+     * Telecom nor AudioSwitch routing yet. Guarded by `this`.
+     */
+    private var awaitingTelecomRegistration = false
+
+    /**
+     * Follows the call's Telecom registration until routing is settled: while it is in flight, or
+     * until Telecom lists its first routes. Guarded by `this`.
+     */
+    private var telecomWatch: Job? = null
 
     /** Setup actions waiting for Telecom's first routes. Guarded by `this`. */
     private val pendingTelecomSetupActions = mutableListOf<() -> Unit>()
@@ -700,7 +712,7 @@ class MicrophoneManager(
     }
 
     fun pause(fromUser: Boolean = true) {
-        enforceSetup(needsRoutes = false) {
+        enforceSetup(needsRoutes = false, startsRouting = false) {
             // pause the microphone, and when resuming switched back to the previous state
             priorStatus = _status.value
             disable(fromUser = fromUser)
@@ -708,7 +720,7 @@ class MicrophoneManager(
     }
 
     fun resume(fromUser: Boolean = true) {
-        enforceSetup(needsRoutes = false) {
+        enforceSetup(needsRoutes = false, startsRouting = false) {
             priorStatus?.let {
                 if (it == DeviceStatus.Enabled) {
                     enable(fromUser = fromUser)
@@ -720,7 +732,7 @@ class MicrophoneManager(
     /** Disable the audio track. Audio is still captured, but not send.
      * This allows for the "you are muted" toast to indicate you are talking while muted */
     fun disable(fromUser: Boolean = true) {
-        enforceSetup(needsRoutes = false) {
+        enforceSetup(needsRoutes = false, startsRouting = false) {
             if (fromUser) {
                 _status.value = DeviceStatus.Disabled
             }
@@ -1355,6 +1367,9 @@ class MicrophoneManager(
         synchronized(this) {
             telecomRouter?.stop()
             telecomRouter = null
+            telecomWatch?.cancel()
+            telecomWatch = null
+            awaitingTelecomRegistration = false
             telecomRoutingFailed = false
             pendingTelecomSetupActions.clear()
         }
@@ -1372,10 +1387,16 @@ class MicrophoneManager(
     /**
      * [needsRoutes]: false for an action that does not read or change the route (the microphone
      * on and off), which then runs without waiting for Telecom's first routes.
+     *
+     * [startsRouting]: false for an action that turns something off (mute, pause). On a call whose
+     * routing never started it only runs the action: leaving a call that never joined (a declined
+     * ring, a call ended before it was answered) disables the microphone, and that must not start
+     * AudioSwitch or Telecom routing for it.
      */
     internal fun setup(
         preferSpeaker: Boolean = false,
         needsRoutes: Boolean = true,
+        startsRouting: Boolean = true,
         onAudioDevicesUpdate: (() -> Unit)? = null,
     ) {
         synchronized(this) {
@@ -1388,13 +1409,18 @@ class MicrophoneManager(
                 return
             }
 
-            if (telecomRouter != null) {
-                // Waiting for Telecom's first routes; run once they are known.
+            if (telecomRouter != null || awaitingTelecomRegistration) {
+                // Waiting for Telecom's registration or first routes; run once they are known.
                 if (needsRoutes) {
                     capturedOnAudioDevicesUpdate?.let(pendingTelecomSetupActions::add)
                 } else {
                     capturedOnAudioDevicesUpdate?.invoke()
                 }
+                return
+            }
+
+            if (!startsRouting && !::audioHandler.isInitialized) {
+                capturedOnAudioDevicesUpdate?.invoke()
                 return
             }
 
@@ -1469,10 +1495,15 @@ class MicrophoneManager(
     }
 
     /**
-     * Routes the call through Telecom alone when it is registered with Telecom (see
-     * [TelecomAudioRouter]); AudioSwitch is not started. Setup completes with Telecom's first
-     * routes. When they do not come within [TELECOM_ROUTES_WAIT_TIMEOUT] (registration failed),
-     * AudioSwitch routes the call as it does without Telecom.
+     * Hands the call's routing to Telecom or AudioSwitch by its Telecom registration, so the two
+     * never both own the route (see [telecomRoutingFor]):
+     * - registered: Telecom alone routes it ([TelecomAudioRouter]); AudioSwitch is not started.
+     *   Setup completes with Telecom's first routes.
+     * - registration in flight: nothing routes until it lands (then Telecom) or fails (then
+     *   AudioSwitch). core-telecom bounds the wait: it gives up on a registration Telecom does
+     *   not confirm.
+     * - not registered (registration happens at ring time, long before setup at join, so this is
+     *   a failed or ended one): returns false and AudioSwitch routes the call at once.
      *
      * Called with the lock held. Returns false when the call is not handed to Telecom.
      */
@@ -1483,7 +1514,52 @@ class MicrophoneManager(
     ): Boolean {
         if (telecomRoutingFailed) return false
         val telecomRepository = mediaManager.call.state.jetpackTelecomRepository ?: return false
+        val routing = telecomRoutingFor(
+            telecomRepository.currentCall.value,
+            telecomRepository.registering.value,
+        )
+        logger.i { "[setup] Telecom registration says $routing for ${mediaManager.call.cid}" }
+        when (routing) {
+            TelecomRouting.AudioSwitch -> return false
+            TelecomRouting.Telecom -> routeThroughTelecom(telecomRepository, preferSpeaker)
+            TelecomRouting.Wait -> awaitTelecomRegistration(telecomRepository, preferSpeaker)
+        }
+        onAudioDevicesUpdate?.let(pendingTelecomSetupActions::add)
+        return true
+    }
 
+    /** Called with the lock held. */
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun awaitTelecomRegistration(
+        telecomRepository: JetpackTelecomRepository,
+        preferSpeaker: Boolean,
+    ) {
+        awaitingTelecomRegistration = true
+        watchTelecom { watch ->
+            val routing = telecomRepository.routingUpdates().first { it != TelecomRouting.Wait }
+            val actions = synchronized(this@MicrophoneManager) {
+                if (telecomWatch !== watch) return@watchTelecom
+                awaitingTelecomRegistration = false
+                telecomWatch = null
+                if (routing == TelecomRouting.Telecom) {
+                    // The waiting actions now wait for Telecom's first routes.
+                    routeThroughTelecom(telecomRepository, preferSpeaker)
+                    return@watchTelecom
+                }
+                logger.w { "[setup] Telecom registration failed; AudioSwitch routes the call" }
+                telecomRoutingFailed = true
+                pendingTelecomSetupActions.toList().also { pendingTelecomSetupActions.clear() }
+            }
+            setup(preferSpeaker) { actions.forEach { it() } }
+        }
+    }
+
+    /** Called with the lock held. */
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun routeThroughTelecom(
+        telecomRepository: JetpackTelecomRepository,
+        preferSpeaker: Boolean,
+    ) {
         logger.i { "[setup] Telecom routes this call; AudioSwitch is not started" }
         lateinit var router: TelecomAudioRouter
         router = TelecomAudioRouter(
@@ -1492,25 +1568,40 @@ class MicrophoneManager(
             onRoutes = { devices, selected -> onTelecomRoutes(router, devices, selected) },
         )
         telecomRouter = router
-        onAudioDevicesUpdate?.let(pendingTelecomSetupActions::add)
         router.start()
 
-        mediaManager.scope.launch {
-            delay(TELECOM_ROUTES_WAIT_TIMEOUT)
+        // Telecom can drop the call before it lists any route (disconnected, registration over).
+        // Only then does AudioSwitch take over: a Telecom call that is slow to list routes is still
+        // routed by Telecom, and starting AudioSwitch next to it would make two owners.
+        watchTelecom { watch ->
+            telecomRepository.routingUpdates().first { it == TelecomRouting.AudioSwitch }
             val actions = synchronized(this@MicrophoneManager) {
-                if (telecomRouter !== router || setupCompleted.get()) return@launch
-                logger.w {
-                    "[setup] Telecom gave no routes in $TELECOM_ROUTES_WAIT_TIMEOUT; AudioSwitch routes the call"
-                }
+                if (telecomWatch !== watch || telecomRouter !== router) return@watchTelecom
+                logger.w { "[setup] Telecom dropped the call before listing routes; AudioSwitch routes it" }
                 router.stop()
                 telecomRouter = null
+                telecomWatch = null
                 telecomRoutingFailed = true
                 pendingTelecomSetupActions.toList().also { pendingTelecomSetupActions.clear() }
             }
             setup(preferSpeaker) { actions.forEach { it() } }
         }
-        return true
     }
+
+    /**
+     * Starts [block] as the call's [telecomWatch], replacing any earlier one. [block] gets its own
+     * job to tell, under the lock, whether it is still the current watch. Called with the lock held.
+     */
+    private fun watchTelecom(block: suspend (watch: Job) -> Unit) {
+        telecomWatch?.cancel()
+        lateinit var watch: Job
+        watch = mediaManager.scope.launch(start = CoroutineStart.LAZY) { block(watch) }
+        telecomWatch = watch
+        watch.start()
+    }
+
+    private fun JetpackTelecomRepository.routingUpdates(): Flow<TelecomRouting> =
+        combine(currentCall, registering, ::telecomRoutingFor)
 
     private fun onTelecomRoutes(
         router: TelecomAudioRouter,
@@ -1528,6 +1619,8 @@ class MicrophoneManager(
             // separately.
             if (devices.isEmpty() || selected == null || setupCompleted.get()) return
             setupCompleted.set(true)
+            telecomWatch?.cancel()
+            telecomWatch = null
             pendingTelecomSetupActions.toList().also { pendingTelecomSetupActions.clear() }
         }
         actions.forEach { it() }
@@ -1536,10 +1629,12 @@ class MicrophoneManager(
     internal fun enforceSetup(
         preferSpeaker: Boolean = false,
         needsRoutes: Boolean = true,
+        startsRouting: Boolean = true,
         actual: () -> Unit,
     ) = setup(
         preferSpeaker,
         needsRoutes = needsRoutes,
+        startsRouting = startsRouting,
         onAudioDevicesUpdate = actual,
     )
 
@@ -1550,6 +1645,19 @@ class MicrophoneManager(
             logger.e { "Audio handler not initialized. Ensure calling setup(), before using the handler." }
         }
     }
+}
+
+/** Who routes a call's audio, by its Telecom registration (see [MicrophoneManager.setup]). */
+internal enum class TelecomRouting { Telecom, Wait, AudioSwitch }
+
+/**
+ * [TelecomRouting.Telecom] for a call Telecom has, [TelecomRouting.Wait] while its registration is
+ * in flight, otherwise (never registered, failed or ended) [TelecomRouting.AudioSwitch].
+ */
+internal fun telecomRoutingFor(call: TelecomCall, registering: Boolean): TelecomRouting = when {
+    call is TelecomCall.Registered -> TelecomRouting.Telecom
+    registering -> TelecomRouting.Wait
+    else -> TelecomRouting.AudioSwitch
 }
 
 public sealed class CameraDirection {

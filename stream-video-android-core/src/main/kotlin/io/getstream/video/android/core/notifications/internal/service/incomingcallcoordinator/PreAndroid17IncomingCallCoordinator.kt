@@ -85,6 +85,7 @@ internal class PreAndroid17IncomingCallCoordinator(
         val formattedCallDisplayName = request.callDisplayName
             ?.takeIf { it.isNotBlank() }
             ?: DEFAULT_CALL_TEXT
+        jetpackTelecomRepository.markRegistrationPending()
         call.scope.launch {
             jetpackTelecomRepository.registerCall(
                 displayName = formattedCallDisplayName,

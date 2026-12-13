@@ -71,6 +71,7 @@ class PreAndroid17IncomingCallCoordinatorTest {
     @Before
     fun setup() {
         callScope = TestScope(StandardTestDispatcher())
+        every { repository.markRegistrationPending() } just runs
         every { client.call(callId.type, callId.id) } returns call
         every { client.telecomConfig } returns TelecomConfig("stream")
         every { call.state } returns callState

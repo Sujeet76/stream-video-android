@@ -103,8 +103,8 @@ class MicrophoneManagerTest {
 
         every { mediaManager.context } returns context
         every { context.getSystemService(any()) } returns mockk<AudioManager>(relaxed = true)
-        every { microphoneManager.setup(any(), any(), any()) } answers {
-            thirdArg<(() -> Unit)?>()?.invoke()
+        every { microphoneManager.setup(any(), any(), any(), any()) } answers {
+            arg<(() -> Unit)?>(3)?.invoke()
         }
 
         microphoneManager.setup()
@@ -115,7 +115,7 @@ class MicrophoneManagerTest {
             microphoneManager.setup()
             microphoneManager.cleanup()
             microphoneManager.resume()
-            microphoneManager.setup(any(), any(), any())
+            microphoneManager.setup(any(), any(), any(), any())
         }
     }
 
@@ -134,7 +134,9 @@ class MicrophoneManagerTest {
         every { mockCallState.ownCapabilities.value } returns listOf(OwnCapability.SendAudio)
 
         val slot = slot<() -> Unit>()
-        every { spyMicrophoneManager.setup(any(), any(), capture(slot)) } answers { slot.captured.invoke() }
+        every {
+            spyMicrophoneManager.setup(any(), any(), any(), capture(slot))
+        } answers { slot.captured.invoke() }
 
         // When
         spyMicrophoneManager.priorStatus = DeviceStatus.Enabled
@@ -369,20 +371,121 @@ class MicrophoneManagerTest {
     }
 
     @Test
-    fun `a Telecom call that never lists routes falls back to AudioSwitch`() = runTest {
+    fun `a failed Telecom registration hands the call to AudioSwitch`() =
+        runTest {
+            val currentCall = MutableStateFlow<TelecomCall>(TelecomCall.None)
+            val registering = MutableStateFlow(true)
+            val microphoneManager =
+                telecomRoutedMicrophone(currentCall, backgroundScope, registering)
+            var ran = 0
+            microphoneManager.setup { ran++ }
+            runCurrent()
+            // Nothing routes while the registration is in flight, however long it takes.
+            advanceTimeBy(10_000)
+            runCurrent()
+            assertFalse(microphoneManager.setCommunicationAudioModeEnabled(false))
+            assertEquals(0, ran)
+
+            registering.value = false
+            runCurrent()
+
+            // AudioSwitch now routes the call.
+            assertTrue(microphoneManager.setCommunicationAudioModeEnabled(false))
+            val audioSwitchDevices = microphoneManager.devices.value
+            val earpiece =
+                mockTelecomEndpoint(CallEndpointCompat.TYPE_EARPIECE, uuid(1), "Earpiece")
+            currentCall.value = registeredTelecomCall(earpiece, listOf(earpiece))
+            runCurrent()
+            // Telecom does not feed the device list next to AudioSwitch.
+            assertEquals(audioSwitchDevices, microphoneManager.devices.value)
+        }
+
+    @Test
+    fun `a Telecom registration landing late hands the call to Telecom alone`() = runTest {
         val currentCall = MutableStateFlow<TelecomCall>(TelecomCall.None)
-        val microphoneManager = telecomRoutedMicrophone(currentCall, backgroundScope)
+        val registering = MutableStateFlow(true)
+        val microphoneManager = telecomRoutedMicrophone(currentCall, backgroundScope, registering)
+        var ran = 0
+        microphoneManager.setup { ran++ }
+        advanceTimeBy(10_000)
+        runCurrent()
+
+        val earpiece = mockTelecomEndpoint(CallEndpointCompat.TYPE_EARPIECE, uuid(1), "Earpiece")
+        currentCall.value = registeredTelecomCall(earpiece, listOf(earpiece))
+        registering.value = false
+        runCurrent()
+
+        assertEquals(1, ran)
+        assertEquals("Earpiece", microphoneManager.selectedDevice.value?.name)
+        assertFalse(microphoneManager.setCommunicationAudioModeEnabled(false))
+    }
+
+    @Test
+    fun `a call not registered with Telecom at setup is routed by AudioSwitch at once`() = runTest {
+        val currentCall = MutableStateFlow<TelecomCall>(TelecomCall.None)
+        val microphoneManager =
+            telecomRoutedMicrophone(currentCall, backgroundScope, MutableStateFlow(false))
+
         microphoneManager.setup()
         runCurrent()
 
-        advanceTimeBy(3_001)
-        runCurrent()
+        assertTrue(microphoneManager.setCommunicationAudioModeEnabled(false))
+    }
+
+    @Test
+    fun `Telecom dropping the call before it lists routes hands it to AudioSwitch`() = runTest {
         val earpiece = mockTelecomEndpoint(CallEndpointCompat.TYPE_EARPIECE, uuid(1), "Earpiece")
-        currentCall.value = registeredTelecomCall(earpiece, listOf(earpiece))
+        val currentCall = MutableStateFlow<TelecomCall>(registeredTelecomCall(null, emptyList()))
+        val microphoneManager =
+            telecomRoutedMicrophone(currentCall, backgroundScope, MutableStateFlow(false))
+        var ran = 0
+        microphoneManager.setup { ran++ }
+        advanceTimeBy(10_000)
+        runCurrent()
+        // A Telecom call slow to list routes stays with Telecom.
+        assertFalse(microphoneManager.setCommunicationAudioModeEnabled(false))
+        assertEquals(0, ran)
+
+        currentCall.value = TelecomCall.None
         runCurrent()
 
-        // Telecom no longer feeds the device list.
+        assertTrue(microphoneManager.setCommunicationAudioModeEnabled(false))
+        val audioSwitchDevices = microphoneManager.devices.value
+        currentCall.value = registeredTelecomCall(earpiece, listOf(earpiece))
+        runCurrent()
+        assertEquals(audioSwitchDevices, microphoneManager.devices.value)
+    }
+
+    @Test
+    fun `muting a call whose routing never started does not start it`() = runTest {
+        val earpiece = mockTelecomEndpoint(CallEndpointCompat.TYPE_EARPIECE, uuid(1), "Earpiece")
+        val currentCall =
+            MutableStateFlow<TelecomCall>(registeredTelecomCall(earpiece, listOf(earpiece)))
+        val microphoneManager =
+            telecomRoutedMicrophone(currentCall, backgroundScope, MutableStateFlow(false))
+
+        microphoneManager.disable()
+        microphoneManager.pause()
+        microphoneManager.resume()
+        runCurrent()
+
+        assertEquals(DeviceStatus.Disabled, microphoneManager.status.value)
+        // Neither Telecom nor AudioSwitch routes it.
         assertTrue(microphoneManager.devices.value.isEmpty())
+        assertFalse(microphoneManager.setCommunicationAudioModeEnabled(false))
+        assertNull(microphoneManager.audioManager)
+    }
+
+    @Test
+    fun `routing follows the Telecom registration`() {
+        val registered = registeredTelecomCall(null, emptyList())
+        assertEquals(TelecomRouting.Telecom, telecomRoutingFor(registered, registering = false))
+        assertEquals(TelecomRouting.Telecom, telecomRoutingFor(registered, registering = true))
+        assertEquals(TelecomRouting.Wait, telecomRoutingFor(TelecomCall.None, registering = true))
+        assertEquals(
+            TelecomRouting.AudioSwitch,
+            telecomRoutingFor(TelecomCall.None, registering = false),
+        )
     }
 
     @Test
@@ -1227,8 +1330,8 @@ class MicrophoneManagerTest {
 
         val microphoneManager =
             spyk(MicrophoneManager(mediaManager, audioUsage, audioUsageProvider))
-        every { microphoneManager.setup(any(), any(), any()) } answers {
-            thirdArg<(() -> Unit)?>()?.invoke()
+        every { microphoneManager.setup(any(), any(), any(), any()) } answers {
+            arg<(() -> Unit)?>(3)?.invoke()
         }
         return microphoneManager
     }
@@ -1257,10 +1360,12 @@ class MicrophoneManagerTest {
     private fun mockMediaManagerWithTelecom(
         currentCall: MutableStateFlow<TelecomCall>,
         scope: CoroutineScope? = null,
+        registering: MutableStateFlow<Boolean> = MutableStateFlow(false),
     ): MediaManagerImpl {
         val callState = mockk<CallState>(relaxed = true)
         val telecomRepository = mockk<JetpackTelecomRepository>(relaxed = true)
         every { telecomRepository.currentCall } returns currentCall
+        every { telecomRepository.registering } returns registering
         return mockMediaManager(callState = callState).also {
             every { callState.jetpackTelecomRepository } returns telecomRepository
             every { it.speaker } returns mockSpeakerManager(isEnabled = false)
@@ -1268,11 +1373,13 @@ class MicrophoneManagerTest {
         }
     }
 
+    /** [registering] defaults to a registration in flight, as at a ring answered at once. */
     private fun telecomRoutedMicrophone(
         currentCall: MutableStateFlow<TelecomCall>,
         scope: CoroutineScope,
+        registering: MutableStateFlow<Boolean> = MutableStateFlow(true),
     ): MicrophoneManager {
-        val mediaManager = mockMediaManagerWithTelecom(currentCall, scope)
+        val mediaManager = mockMediaManagerWithTelecom(currentCall, scope, registering)
         every { mediaManager.context } returns RuntimeEnvironment.getApplication()
         return MicrophoneManager(mediaManager, audioUsage, audioUsageProvider)
     }
