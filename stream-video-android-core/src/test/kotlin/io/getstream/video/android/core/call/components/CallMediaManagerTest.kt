@@ -29,6 +29,7 @@ import io.getstream.video.android.core.call.connection.StreamPeerConnectionFacto
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import io.mockk.verifyOrder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -102,6 +103,19 @@ class CallMediaManagerTest {
     fun `stopScreenSharing disables screen share`() {
         manager().stopScreenSharing()
         verify { mediaManager.screenShare.disable(fromUser = true) }
+    }
+
+    @Test
+    fun `disableLocalCapture mutes the microphone and then stops its routing setup`() {
+        // Goal: leaving must stop the audio routing setup, or Telecom dropping the call on
+        // detach starts AudioSwitch. Method: disable capture, check the order on the microphone.
+        manager().disableLocalCapture()
+
+        verifyOrder {
+            mediaManager.microphone.disable()
+            mediaManager.microphone.stopRoutingSetup()
+        }
+        verify { mediaManager.camera.disable() }
     }
 
     @Test

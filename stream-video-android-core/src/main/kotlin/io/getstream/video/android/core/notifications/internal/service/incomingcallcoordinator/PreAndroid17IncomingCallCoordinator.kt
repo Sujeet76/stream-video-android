@@ -36,10 +36,10 @@ import io.getstream.video.android.core.notifications.internal.service.StartServi
 import io.getstream.video.android.core.notifications.internal.service.models.ServiceRoute
 import io.getstream.video.android.core.notifications.internal.telecom.TelecomHelper
 import io.getstream.video.android.core.notifications.internal.telecom.TelecomPermissions
+import io.getstream.video.android.core.notifications.internal.telecom.jetpack.launchMarkedRegistration
 import io.getstream.video.android.core.notifications.internal.telecom.telecomAddress
 import io.getstream.video.android.core.utils.safeCallWithResult
 import io.getstream.video.android.model.StreamCallId
-import kotlinx.coroutines.launch
 
 /** Coordinates the legacy incoming-call flow, where CallService owns the ringtone. */
 internal class PreAndroid17IncomingCallCoordinator(
@@ -87,7 +87,7 @@ internal class PreAndroid17IncomingCallCoordinator(
         val formattedCallDisplayName = request.callDisplayName
             ?.takeIf { it.isNotBlank() }
             ?: DEFAULT_CALL_TEXT
-        call.scope.launch {
+        call.scope.launchMarkedRegistration(jetpackTelecomRepository) {
             jetpackTelecomRepository.registerCall(
                 displayName = formattedCallDisplayName,
                 address = addressUri,

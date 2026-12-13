@@ -823,6 +823,12 @@ public class CallState(
         TransitionToRingingStateStrategy.PUBLISHER_CONNECTED,
     )
 
+    /**
+     * Written on the FCM worker (ring pushes) or main (outgoing calls), read by audio setup on
+     * other threads: volatile so setup never sees a stale null and starts AudioSwitch next to
+     * Telecom.
+     */
+    @Volatile
     @InternalStreamVideoApi
     internal var jetpackTelecomRepository: JetpackTelecomRepository? = null
         set(value) {

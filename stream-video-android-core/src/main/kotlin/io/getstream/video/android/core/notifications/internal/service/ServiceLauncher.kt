@@ -49,6 +49,7 @@ import io.getstream.video.android.core.notifications.internal.telecom.TelecomHel
 import io.getstream.video.android.core.notifications.internal.telecom.TelecomPermissions
 import io.getstream.video.android.core.notifications.internal.telecom.jetpack.TelecomCall
 import io.getstream.video.android.core.notifications.internal.telecom.jetpack.TelecomCallAction
+import io.getstream.video.android.core.notifications.internal.telecom.jetpack.launchMarkedRegistration
 import io.getstream.video.android.core.notifications.internal.telecom.telecomAddress
 import io.getstream.video.android.core.utils.isAndroid17OrHigher
 import io.getstream.video.android.model.StreamCallId
@@ -176,22 +177,22 @@ internal class ServiceLauncher(private val client: StreamVideoClient) {
                     )})"
                 }
 
+                // Launched on its own, not nested in another launch: the mark is released if
+                // this coroutine never runs, which a nested launch could not see.
+                call.scope.launchMarkedRegistration(jetpackTelecomRepository, Dispatchers.Default) {
+                    jetpackTelecomRepository.registerCall(
+                        formattedCallDisplayName,
+                        addressUri,
+                        false,
+                        call.isVideoEnabled(),
+                    )
+                }
                 call.scope.launch(Dispatchers.Default) {
-                    launch {
-                        jetpackTelecomRepository.registerCall(
-                            formattedCallDisplayName,
-                            addressUri,
-                            false,
-                            call.isVideoEnabled(),
-                        )
-                    }
-                    launch {
-                        delay(2000L)
-                        val result = (jetpackTelecomRepository.currentCall.value as? TelecomCall.Registered)?.processAction(
-                            TelecomCallAction.Activate,
-                        )
-                        logger.d { "Telecom is activated: $result" }
-                    }
+                    delay(2000L)
+                    val result = (jetpackTelecomRepository.currentCall.value as? TelecomCall.Registered)?.processAction(
+                        TelecomCallAction.Activate,
+                    )
+                    logger.d { "Telecom is activated: $result" }
                 }
             }
         }

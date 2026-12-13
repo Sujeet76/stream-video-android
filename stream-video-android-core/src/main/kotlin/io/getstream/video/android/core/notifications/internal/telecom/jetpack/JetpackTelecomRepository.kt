@@ -31,6 +31,8 @@ import io.getstream.log.taggedLogger
 import io.getstream.video.android.core.notifications.internal.telecom.IncomingCallTelecomAction
 import io.getstream.video.android.model.StreamCallId
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,6 +41,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.consumeAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 
 internal class JetpackTelecomRepository(
     private val callsManager: CallsManager,
@@ -100,6 +105,23 @@ internal class JetpackTelecomRepository(
             }
             check(registrationCount > registrationMarkCount) { "The claim is not counted" }
             _registering.value = true
+        }
+    }
+
+    /**
+     * Gives back a mark whose [registerCall] never ran: its coroutine was cancelled before it was
+     * dispatched (the call's scope ended first). Without this the mark would keep [registering]
+     * true for the repository's whole life. Marks are interchangeable, so if no mark is left a
+     * [registerCall] that came without one has already taken it over and will release it.
+     */
+    fun releaseUnclaimedMark() {
+        synchronized(registrationLock) {
+            check(registrationCount >= registrationMarkCount) { "More marks than registrations" }
+            if (registrationMarkCount > 0) {
+                registrationMarkCount--
+                registrationCount--
+                _registering.value = registrationCount > 0
+            }
         }
     }
 
@@ -475,4 +497,31 @@ internal class JetpackTelecomRepository(
             else -> VideoProfile.STATE_AUDIO_ONLY
         }
     }
+}
+
+/**
+ * Launches the [registerCall][JetpackTelecomRepository.registerCall] that a
+ * [markRegistrationPending][JetpackTelecomRepository.markRegistrationPending] was made for. If
+ * the coroutine is cancelled before it runs (the scope ended between the mark and the dispatch),
+ * the mark is released, so [registering][JetpackTelecomRepository.registering] does not stay true.
+ * [register] must call `registerCall` first: it claims the mark before its first suspension.
+ *
+ * Not `CoroutineStart.ATOMIC`: it is experimental in kotlinx.coroutines 1.9.
+ */
+internal fun CoroutineScope.launchMarkedRegistration(
+    repository: JetpackTelecomRepository,
+    context: CoroutineContext = EmptyCoroutineContext,
+    register: suspend () -> Unit,
+): Job {
+    val started = AtomicBoolean(false)
+    val job = launch(context) {
+        started.set(true)
+        register()
+    }
+    job.invokeOnCompletion {
+        if (!started.get()) {
+            repository.releaseUnclaimedMark()
+        }
+    }
+    return job
 }

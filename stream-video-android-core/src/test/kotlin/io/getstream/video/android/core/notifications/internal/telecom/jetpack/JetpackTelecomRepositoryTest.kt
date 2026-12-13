@@ -30,6 +30,8 @@ import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -206,6 +208,61 @@ class JetpackTelecomRepositoryTest {
             assertTrue(registeredSeen)
             assertFalse(repository.registering.value)
         }
+
+    @Test
+    fun `a mark whose registration never runs is released`() = runTest {
+        // Goal: a mark must not keep `registering` true when the call's scope ends before the
+        // registering coroutine is dispatched. Method: mark, launch on an already cancelled
+        // scope, and check the count is back to zero without registerCall running.
+        val callScope = CoroutineScope(Job().apply { cancel() })
+        repository.markRegistrationPending()
+        assertTrue(repository.registering.value)
+
+        var ran = false
+        val job = callScope.launchMarkedRegistration(repository) { ran = true }
+        job.join()
+
+        assertFalse(ran)
+        assertFalse(repository.registering.value)
+    }
+
+    @Test
+    fun `a launched registration keeps its mark until registerCall is over`() = runTest {
+        // Goal: the helper releases nothing for a coroutine that ran; registerCall owns the
+        // mark. Method: a registration that fails, launched on a live scope.
+        coEvery {
+            callsManager.addCall(any(), any(), any(), any(), any(), any())
+        } throws IllegalStateException("Telecom rejected call")
+        repository.markRegistrationPending()
+        var registeringDuringFailure = false
+
+        val job = launchMarkedRegistration(repository) {
+            repository.registerCall(
+                "Caller",
+                Uri.parse("stream:call-id"),
+                true,
+                false,
+                onRegistered = { error("Registration must not succeed") },
+                onException = { registeringDuringFailure = repository.registering.value },
+            )
+        }
+        job.join()
+
+        assertTrue(registeringDuringFailure)
+        assertFalse(repository.registering.value)
+    }
+
+    @Test
+    fun `an unclaimed mark is released only once`() {
+        // Goal: a release with no mark left (a registerCall without one has taken it over and
+        // will release it) changes nothing and never counts below zero. Method: release twice.
+        repository.markRegistrationPending()
+        repository.releaseUnclaimedMark()
+        assertFalse(repository.registering.value)
+
+        repository.releaseUnclaimedMark()
+        assertFalse(repository.registering.value)
+    }
 
     @Test
     fun `a second registerCall during a call leaves the first one's state alone`() = runTest {

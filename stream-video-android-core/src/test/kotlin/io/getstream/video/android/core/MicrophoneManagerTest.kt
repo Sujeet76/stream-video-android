@@ -410,8 +410,9 @@ class MicrophoneManagerTest {
         runCurrent()
 
         val earpiece = mockTelecomEndpoint(CallEndpointCompat.TYPE_EARPIECE, uuid(1), "Earpiece")
+        // `registering` stays true while the call is registered: it counts the registration
+        // until registerCall returns.
         currentCall.value = registeredTelecomCall(earpiece, listOf(earpiece))
-        registering.value = false
         runCurrent()
 
         assertEquals(1, ran)
@@ -497,6 +498,30 @@ class MicrophoneManagerTest {
     }
 
     @Test
+    fun `resuming a microphone that was off before the pause keeps it off and unrouted`() =
+        runTest {
+            // Goal: resume restores only an Enabled prior status, and on a microphone whose
+            // routing never started it neither enables it nor starts routing. Method: prior
+            // status Disabled on a registered Telecom call that a setup would route at once.
+            val earpiece =
+                mockTelecomEndpoint(CallEndpointCompat.TYPE_EARPIECE, uuid(1), "Earpiece")
+            val currentCall =
+                MutableStateFlow<TelecomCall>(registeredTelecomCall(earpiece, listOf(earpiece)))
+            val microphoneManager =
+                telecomRoutedMicrophone(currentCall, backgroundScope, MutableStateFlow(false))
+            microphoneManager.disable()
+            microphoneManager.priorStatus = DeviceStatus.Disabled
+
+            microphoneManager.resume()
+            runCurrent()
+
+            assertEquals(DeviceStatus.Disabled, microphoneManager.status.value)
+            assertTrue(microphoneManager.devices.value.isEmpty())
+            assertFalse(microphoneManager.setCommunicationAudioModeEnabled(false))
+            assertNull(microphoneManager.audioManager)
+        }
+
+    @Test
     fun `leaving while the Telecom registration is in flight starts no AudioSwitch`() = runTest {
         // Goal: leaving ends the registration, which must not read as a failed one. Method:
         // leave during the wait, then let the registration go the way a leave makes it go.
@@ -563,18 +588,17 @@ class MicrophoneManagerTest {
 
     @Test
     fun `a registration landing while setup reads it hands the call to Telecom`() = runTest {
-        // Goal: setup reads `registering` before `currentCall`, so a registration that lands
-        // between the two reads is never taken for "not registered". Method: the registration
-        // lands, and its flag drops, at the moment setup reads the flag. Read the other way
-        // round (the call, None, then the flag, false) this starts AudioSwitch.
+        // Goal: a registration that lands between setup's two reads hands the call to Telecom.
+        // Method: the call becomes Registered at the moment setup reads `registering`. Under
+        // counted semantics `registering` stays true while the call is registered, so this is
+        // the only landing interleaving (the flag never drops as the registration lands).
         val currentCall = MutableStateFlow<TelecomCall>(TelecomCall.None)
         val flag = MutableStateFlow(true)
         val earpiece = mockTelecomEndpoint(CallEndpointCompat.TYPE_EARPIECE, uuid(1), "Earpiece")
         val registering = mockk<StateFlow<Boolean>>()
         every { registering.value } answers {
             currentCall.value = registeredTelecomCall(earpiece, listOf(earpiece))
-            flag.value = false
-            false
+            flag.value
         }
         coEvery { registering.collect(any()) } coAnswers { flag.collect(firstArg()) }
         val microphoneManager = telecomRoutedMicrophone(currentCall, backgroundScope, registering)

@@ -45,6 +45,7 @@ import io.getstream.video.android.core.notifications.internal.telecom.TelecomCal
 import io.getstream.video.android.core.notifications.internal.telecom.TelecomHelper
 import io.getstream.video.android.core.notifications.internal.telecom.TelecomPermissions
 import io.getstream.video.android.core.notifications.internal.telecom.jetpack.JetpackTelecomRepository
+import io.getstream.video.android.core.notifications.internal.telecom.jetpack.launchMarkedRegistration
 import io.getstream.video.android.core.notifications.internal.telecom.telecomAddress
 import io.getstream.video.android.model.StreamCallId
 import kotlinx.coroutines.launch
@@ -93,7 +94,7 @@ internal class Android17IncomingCallCoordinator(
         val address = telecomAddress(client.telecomConfig?.schema)
         val displayName = request.callDisplayName?.takeIf(String::isNotBlank) ?: DEFAULT_CALL_TEXT
 
-        call.scope.launch {
+        call.scope.launchMarkedRegistration(repository) {
             repository.registerCall(
                 displayName = displayName,
                 address = address,

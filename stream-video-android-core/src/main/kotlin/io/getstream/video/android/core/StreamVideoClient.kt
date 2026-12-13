@@ -164,6 +164,7 @@ import org.webrtc.ManagedAudioProcessingFactory
 import retrofit2.HttpException
 import java.io.IOException
 import java.util.*
+import java.util.concurrent.ConcurrentHashMap
 
 internal const val WAIT_FOR_CONNECTION_ID_TIMEOUT = 5000L
 internal const val defaultAudioUsage = AudioAttributes.USAGE_VOICE_COMMUNICATION
@@ -233,7 +234,20 @@ internal class StreamVideoClient internal constructor(
 
     private val logger by taggedLogger("Call:StreamVideo")
     private var subscriptions = mutableSetOf<EventSubscription>()
-    private var calls = mutableMapOf<String, Call>()
+
+    /**
+     * Calls by cid. Read and written from the FCM worker (ring pushes), the socket on IO
+     * (ring events, queryCalls, re-watch) and main (services, receivers, the app). A plain
+     * map gave two Calls for one cid (Telecom on one, the join on the other), an NPE when
+     * cleanup removed the entry between contains and get, and a
+     * ConcurrentModificationException in the re-watch loop. A ConcurrentHashMap makes
+     * each read and iteration safe; [callsLock] makes create-if-absent atomic in [call].
+     * Declared as MutableMap because tests replace it by reflection.
+     */
+    private var calls: MutableMap<String, Call> = ConcurrentHashMap()
+
+    /** Guards create-if-absent in [call], so one cid never gets two Calls. */
+    private val callsLock = Any()
     private val destroyedCalls = LruCache<Int, Call>(100)
     internal val callSoundAndVibrationPlayer = CallSoundAndVibrationPlayer(context)
 
@@ -248,7 +262,11 @@ internal class StreamVideoClient internal constructor(
             destroyedCalls.put(call.hashCode(), call)
         }
         logger.d { "[cleanup] Removing call from cache: ${call.cid}" }
-        calls.remove(call.cid)
+        // Remove this instance only: a stale duplicate's cleanup must never evict the live Call.
+        val removed = calls.remove(call.cid, call)
+        if (!removed) {
+            logger.w { "[cleanup] Call not cached as this instance, kept the cached one: ${call.cid}" }
+        }
     }
 
     override fun cleanup() {
@@ -1271,13 +1289,16 @@ internal class StreamVideoClient internal constructor(
         val idOrRandom = id.ifEmpty { UUID.randomUUID().toString() }
 
         val cid = "$type:$idOrRandom"
-        return if (calls.contains(cid)) {
-            calls[cid]!!
-        } else {
-            val call = Call(this, type, idOrRandom, user)
-            calls[cid] = call
-            call
+        // Fast path without the lock: the common case is a Call that already exists.
+        calls[cid]?.let { return it }
+        // Create under a lock, not with an unlocked getOrPut (two threads would each build a
+        // Call, and the loser's constructor has already launched coroutines that would leak)
+        // nor computeIfAbsent (the heavy constructor would run under the map's bin lock).
+        val call = synchronized(callsLock) {
+            calls.getOrPut(cid) { Call(this, type, idOrRandom, user) }
         }
+        check(call.cid == cid) { "call() returned ${call.cid} for $cid" }
+        return call
     }
 
     @OptIn(InternalCoroutinesApi::class)
