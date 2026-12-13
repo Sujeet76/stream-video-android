@@ -58,6 +58,7 @@ import org.junit.Before
 import org.threeten.bp.OffsetDateTime
 import java.io.InterruptedIOException
 import java.net.UnknownHostException
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -221,7 +222,7 @@ class StreamVideoClientTest {
 
         client::class.java.getDeclaredField("calls").apply {
             isAccessible = true
-            set(client, mutableMapOf("video:123" to call))
+            set(client, ConcurrentHashMap(mapOf("video:123" to call)))
         }
 
         client.propagateEventToCall("video:123", event)

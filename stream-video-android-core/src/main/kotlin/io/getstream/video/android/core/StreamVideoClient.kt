@@ -242,9 +242,8 @@ internal class StreamVideoClient internal constructor(
      * cleanup removed the entry between contains and get, and a
      * ConcurrentModificationException in the re-watch loop. A ConcurrentHashMap makes
      * each read and iteration safe; [callsLock] makes create-if-absent atomic in [call].
-     * Declared as MutableMap because tests replace it by reflection.
      */
-    private var calls: MutableMap<String, Call> = ConcurrentHashMap()
+    private var calls = ConcurrentHashMap<String, Call>()
 
     /** Guards create-if-absent in [call], so one cid never gets two Calls. */
     private val callsLock = Any()
@@ -1294,7 +1293,7 @@ internal class StreamVideoClient internal constructor(
         // Create under a lock, not with an unlocked getOrPut (two threads would each build a
         // Call, and the loser's constructor has already launched coroutines that would leak)
         // nor computeIfAbsent (the heavy constructor would run under the map's bin lock).
-        val call = synchronized(callsLock) {
+        return synchronized(callsLock) {
             calls.getOrPut(cid) {
                 Call(this, type, idOrRandom, user).also {
                     // Identity in the log: one cid must only ever show one call@ value per life.
@@ -1302,8 +1301,6 @@ internal class StreamVideoClient internal constructor(
                 }
             }
         }
-        check(call.cid == cid) { "call() returned ${call.cid} for $cid" }
-        return call
     }
 
     @OptIn(InternalCoroutinesApi::class)

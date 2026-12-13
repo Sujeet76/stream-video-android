@@ -227,14 +227,15 @@ class JetpackTelecomRepositoryTest {
     }
 
     @Test
-    fun `a launched registration keeps its mark until registerCall is over`() = runTest {
-        // Goal: the helper releases nothing for a coroutine that ran; registerCall owns the
-        // mark. Method: a registration that fails, launched on a live scope.
+    fun `a launched registration that ran releases no other registration's mark`() = runTest {
+        // Goal: the helper releases a mark only for a coroutine that never ran. Method: model
+        // Android 17's fallback: the launched registration fails and marks a retry in
+        // onException. After the launched job ends, the retry's mark must still count; a
+        // helper that released on every completion would take it.
         coEvery {
             callsManager.addCall(any(), any(), any(), any(), any(), any())
         } throws IllegalStateException("Telecom rejected call")
         repository.markRegistrationPending()
-        var registeringDuringFailure = false
 
         val job = launchMarkedRegistration(repository) {
             repository.registerCall(
@@ -243,12 +244,13 @@ class JetpackTelecomRepositoryTest {
                 true,
                 false,
                 onRegistered = { error("Registration must not succeed") },
-                onException = { registeringDuringFailure = repository.registering.value },
+                onException = { repository.markRegistrationPending() },
             )
         }
         job.join()
 
-        assertTrue(registeringDuringFailure)
+        assertTrue(repository.registering.value)
+        repository.releaseUnclaimedMark()
         assertFalse(repository.registering.value)
     }
 
