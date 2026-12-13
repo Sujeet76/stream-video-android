@@ -1549,7 +1549,10 @@ class MicrophoneManager(
         // seen as in flight (Wait) or as the call, never as "not registered".
         val registering = telecomRepository.registering.value
         val routing = telecomRoutingFor(telecomRepository.currentCall.value, registering)
-        logger.i { "[setup] Telecom registration says $routing for ${mediaManager.call.cid}" }
+        logger.i {
+            "[setup] Telecom registration says $routing for ${mediaManager.call.cid} " +
+                "(call@${System.identityHashCode(mediaManager.call)})"
+        }
         when (routing) {
             TelecomRouting.AudioSwitch -> return false
             TelecomRouting.Telecom -> routeThroughTelecom(telecomRepository, preferSpeaker)

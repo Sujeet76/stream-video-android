@@ -1295,7 +1295,12 @@ internal class StreamVideoClient internal constructor(
         // Call, and the loser's constructor has already launched coroutines that would leak)
         // nor computeIfAbsent (the heavy constructor would run under the map's bin lock).
         val call = synchronized(callsLock) {
-            calls.getOrPut(cid) { Call(this, type, idOrRandom, user) }
+            calls.getOrPut(cid) {
+                Call(this, type, idOrRandom, user).also {
+                    // Identity in the log: one cid must only ever show one call@ value per life.
+                    logger.i { "[call] created $cid (call@${System.identityHashCode(it)})" }
+                }
+            }
         }
         check(call.cid == cid) { "call() returned ${call.cid} for $cid" }
         return call

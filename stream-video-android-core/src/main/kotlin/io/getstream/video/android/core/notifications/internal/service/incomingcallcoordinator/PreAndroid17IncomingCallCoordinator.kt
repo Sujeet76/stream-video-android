@@ -87,6 +87,10 @@ internal class PreAndroid17IncomingCallCoordinator(
         val formattedCallDisplayName = request.callDisplayName
             ?.takeIf { it.isNotBlank() }
             ?: DEFAULT_CALL_TEXT
+        logger.i {
+            "[showIncomingCall] registering ${call.cid} with Telecom " +
+                "(call@${System.identityHashCode(call)})"
+        }
         call.scope.launchMarkedRegistration(jetpackTelecomRepository) {
             jetpackTelecomRepository.registerCall(
                 displayName = formattedCallDisplayName,

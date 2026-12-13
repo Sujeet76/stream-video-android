@@ -94,6 +94,10 @@ internal class Android17IncomingCallCoordinator(
         val address = telecomAddress(client.telecomConfig?.schema)
         val displayName = request.callDisplayName?.takeIf(String::isNotBlank) ?: DEFAULT_CALL_TEXT
 
+        logger.i {
+            "[showIncomingCall] registering ${call.cid} with Telecom " +
+                "(call@${System.identityHashCode(call)})"
+        }
         call.scope.launchMarkedRegistration(repository) {
             repository.registerCall(
                 displayName = displayName,
