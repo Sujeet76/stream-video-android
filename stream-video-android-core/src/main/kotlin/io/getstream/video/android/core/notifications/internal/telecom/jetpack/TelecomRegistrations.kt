@@ -23,6 +23,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -65,6 +68,60 @@ internal class TelecomRegistrations(
      * answered or given up (JetpackTelecomRepository.DISCONNECT_TIMEOUT_MS_MAX).
      */
     private val ending = LinkedHashSet<Job>()
+
+    /**
+     * Registrations claimed and not yet ended nor over, by their owner's key, in the order they
+     * started. Guarded by [lock]. Ended ones leave at once: they disconnect by themselves.
+     */
+    private val live = LinkedHashMap<Any, LiveRegistration>()
+
+    private val _liveCids = MutableStateFlow<List<String>>(emptyList())
+
+    /**
+     * The cids of [live], each once. What the app's second line of defence compares with the
+     * calls the client still knows: a cid here that the client has dropped was never left, and
+     * its Telecom call would stay until the process dies.
+     */
+    val liveCids: StateFlow<List<String>> = _liveCids.asStateFlow()
+
+    private class LiveRegistration(val cid: String, val end: () -> Unit)
+
+    /**
+     * A registration for [cid] started; [end] ends it as leaving the call does. Until
+     * [untrackLive] with the same [key], [endLive] reaches it.
+     */
+    fun trackLive(key: Any, cid: String, end: () -> Unit) {
+        synchronized(lock) {
+            val previous = live.put(key, LiveRegistration(cid, end))
+            check(previous == null) { "A registration is tracked twice" }
+            publishLiveCids()
+        }
+    }
+
+    /** The registration under [key] ended or is over. Safe to call more than once. */
+    fun untrackLive(key: Any) {
+        synchronized(lock) {
+            if (live.remove(key) != null) publishLiveCids()
+        }
+    }
+
+    /**
+     * Ends every live registration for [cid], as leaving the call does: each disconnects its
+     * Telecom call (at once, or as soon as Telecom creates it), bounded as a leave is. Returns
+     * how many were ended; 0 when none is live.
+     */
+    fun endLive(cid: String): Int {
+        val ends = synchronized(lock) { live.values.filter { it.cid == cid }.map { it.end } }
+        // Outside the lock: ending takes the repository's lock, which is held around trackLive.
+        if (ends.isNotEmpty()) logger.w { "[endLive] ending ${ends.size} registration(s) of $cid" }
+        ends.forEach { it() }
+        return ends.size
+    }
+
+    private fun publishLiveCids() {
+        check(Thread.holdsLock(lock)) { "Published outside the lock" }
+        _liveCids.value = live.values.map { it.cid }.distinct()
+    }
 
     /**
      * Tracks an ended registration until [done] completes, so a registration started meanwhile

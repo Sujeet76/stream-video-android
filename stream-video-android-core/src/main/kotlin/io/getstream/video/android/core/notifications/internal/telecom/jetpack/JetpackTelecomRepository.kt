@@ -177,6 +177,9 @@ internal class JetpackTelecomRepository(
             check(registrationCount > registrationMarkCount) { "The claim is not counted" }
             check(endedMarkCount <= registrationMarkCount) { "More ended marks than marks" }
             liveRegistrations.add(registration)
+            if (!registration.isEnded) {
+                registrations.trackLive(registration, callId.cid) { endRegistration(registration) }
+            }
             _registering.value = true
             return registration
         }
@@ -188,6 +191,7 @@ internal class JetpackTelecomRepository(
             val removed = liveRegistrations.remove(registration)
             check(removed) { "A registration finished twice" }
         }
+        registrations.untrackLive(registration)
         registration.done.complete()
     }
 
@@ -245,6 +249,7 @@ internal class JetpackTelecomRepository(
         if (registration.ended.complete(Unit)) {
             registrations.trackEnding(registration.done)
         }
+        registrations.untrackLive(registration)
         check(registration.isEnded) { "An ended registration is not ended" }
     }
 

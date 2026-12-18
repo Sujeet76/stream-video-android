@@ -90,9 +90,10 @@ class JetpackTelecomRepositoryTest {
 
     private fun newRepository(
         target: TelecomRegistrations = registrations,
+        callId: StreamCallId = StreamCallId("default", "call-id"),
     ) = JetpackTelecomRepository(
         callsManager = callsManager,
-        callId = StreamCallId("default", "call-id"),
+        callId = callId,
         incomingCallTelecomAction = incomingCallTelecomAction,
         registrations = target,
     )
@@ -910,4 +911,141 @@ class JetpackTelecomRepositoryTest {
         assertTrue(job.isCompleted)
         assertNoRegistrationLeft()
     }
+
+    // ---------------------------------------------------------------------------------------
+    // Fork fix 10, second line of defence: the process-wide list of live registrations, which
+    // the app checks against the calls the client still has, and ending one by cid.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    fun `a registration is live from its start until it is left`() = runTest(testDispatcher) {
+        // Goal: the list holds a call from before Telecom has created it until the leave, so
+        // the app sees every registration it could have to end. Method: register, check while
+        // waiting for the connection and while registered, then leave.
+        val telecomCall = FakeTelecomCall()
+        fakeTelecom(telecomCall)
+        assertEquals(emptyList(), registrations.liveCids.value)
+
+        launchRegistration()
+        runCurrent()
+        assertEquals(listOf("default:call-id"), registrations.liveCids.value)
+
+        telecomCall.connectionCreated.complete(Unit)
+        runCurrent()
+        assertTrue(repository.currentCall.value is TelecomCall.Registered)
+        assertEquals(listOf("default:call-id"), registrations.liveCids.value)
+
+        repository.end()
+        // Out of the list at once, before the disconnect has run: it ends by itself.
+        assertEquals(emptyList(), registrations.liveCids.value)
+        advanceUntilIdle()
+        assertNoRegistrationLeft()
+    }
+
+    @Test
+    fun `endLive disconnects a registration nobody left`() = runTest(testDispatcher) {
+        // Goal: the app can end a registration whose call the client dropped without leaving
+        // it, through the same path as a leave. Method: register, end by cid, check one LOCAL
+        // disconnect, the registration over and nothing reported.
+        val telecomCall = FakeTelecomCall()
+        telecomCall.connectionCreated.complete(Unit)
+        fakeTelecom(telecomCall)
+        val onException = mockk<(Exception) -> Unit>(relaxed = true)
+        val job = launchRegistration(onException = onException)
+        runCurrent()
+        assertTrue(repository.currentCall.value is TelecomCall.Registered)
+
+        assertEquals(1, registrations.endLive("default:call-id"))
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) {
+            telecomCall.controlScope.disconnect(match { it.code == DisconnectCause.LOCAL })
+        }
+        assertTrue(job.isCompleted)
+        assertFalse(job.isCancelled)
+        assertTrue(repository.currentCall.value is TelecomCall.None)
+        assertFalse(repository.registering.value)
+        assertEquals(emptyList(), registrations.liveCids.value)
+        verify(exactly = 0) { onException(any()) }
+        assertNoRegistrationLeft()
+    }
+
+    @Test
+    fun `endLive while Telecom creates the call disconnects it once it exists`() =
+        runTest(testDispatcher) {
+            // Goal: ending by cid behaves as a leave for a call Telecom has not created yet.
+            // Method: end by cid while addCall waits, then let the connection arrive.
+            val telecomCall = FakeTelecomCall()
+            fakeTelecom(telecomCall)
+            var registered = false
+            val job = launchRegistration(onRegistered = { registered = true })
+            runCurrent()
+
+            assertEquals(1, registrations.endLive("default:call-id"))
+            telecomCall.connectionCreated.complete(Unit)
+            advanceUntilIdle()
+
+            assertFalse(registered)
+            coVerify(exactly = 1) { telecomCall.controlScope.disconnect(any()) }
+            assertTrue(job.isCompleted)
+            assertNoRegistrationLeft()
+        }
+
+    @Test
+    fun `endLive ends only the given call`() = runTest(testDispatcher) {
+        // Goal: ending one cid never touches another call's registration, and an unknown cid
+        // ends nothing. Method: two registrations on two repositories; end one, then an
+        // unknown cid.
+        val first = FakeTelecomCall()
+        val second = FakeTelecomCall()
+        first.connectionCreated.complete(Unit)
+        second.connectionCreated.complete(Unit)
+        fakeTelecom(first, second)
+        val other = newRepository(callId = StreamCallId("default", "other"))
+        launchRegistration()
+        runCurrent()
+        val otherJob = launchRegistration(target = other)
+        runCurrent()
+        assertEquals(
+            listOf("default:call-id", "default:other"),
+            registrations.liveCids.value,
+        )
+
+        assertEquals(0, registrations.endLive("default:unknown"))
+        assertEquals(1, registrations.endLive("default:call-id"))
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { first.controlScope.disconnect(any()) }
+        coVerify(exactly = 0) { second.controlScope.disconnect(any()) }
+        assertEquals(listOf("default:other"), registrations.liveCids.value)
+        assertTrue(other.currentCall.value is TelecomCall.Registered)
+        assertFalse(otherJob.isCompleted)
+
+        other.end()
+        advanceUntilIdle()
+        assertEquals(emptyList(), registrations.liveCids.value)
+        assertNoRegistrationLeft()
+    }
+
+    @Test
+    fun `a registration that never reaches Telecom is never live after it is over`() =
+        runTest(testDispatcher) {
+            // Goal: no stale entry from a registration that was left before it started or that
+            // Telecom refused. Method: a mark ended before registerCall runs, then a failure.
+            repository.markRegistrationPending()
+            repository.end()
+            launchRegistration()
+            runCurrent()
+            assertEquals(emptyList(), registrations.liveCids.value)
+
+            coEvery {
+                callsManager.addCall(any(), any(), any(), any(), any(), any())
+            } throws IllegalStateException("Telecom rejected call")
+            launchRegistration(onException = {})
+            advanceUntilIdle()
+
+            assertEquals(emptyList(), registrations.liveCids.value)
+            assertFalse(repository.registering.value)
+            assertNoRegistrationLeft()
+        }
 }
