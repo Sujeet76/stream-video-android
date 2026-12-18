@@ -191,6 +191,7 @@ internal class JetpackTelecomRepository(
             val removed = liveRegistrations.remove(registration)
             check(removed) { "A registration finished twice" }
         }
+        // False when the leave or endLive took it out already.
         registrations.untrackLive(registration)
         registration.done.complete()
     }

@@ -1048,4 +1048,53 @@ class JetpackTelecomRepositoryTest {
             assertFalse(repository.registering.value)
             assertNoRegistrationLeft()
         }
+
+    @Test
+    fun `endLive ends every registration of the cid`() = runTest(testDispatcher) {
+        // Goal: two registrations for one cid (a second Call's repository for the same cid) are
+        // listed once and both ended by one endLive. Method: two repositories with the same cid.
+        val first = FakeTelecomCall()
+        val second = FakeTelecomCall()
+        first.connectionCreated.complete(Unit)
+        second.connectionCreated.complete(Unit)
+        fakeTelecom(first, second)
+        val sameCid = newRepository()
+        launchRegistration()
+        runCurrent()
+        launchRegistration(target = sameCid)
+        runCurrent()
+        assertEquals(listOf("default:call-id"), registrations.liveCids.value)
+
+        assertEquals(2, registrations.endLive("default:call-id"))
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { first.controlScope.disconnect(any()) }
+        coVerify(exactly = 1) { second.controlScope.disconnect(any()) }
+        assertEquals(emptyList(), registrations.liveCids.value)
+        assertNoRegistrationLeft()
+    }
+
+    @Test
+    fun `endLive does not count a registration that finished meanwhile`() {
+        // Goal: endLive counts only what it ended, so the app does not report a registration
+        // that was over by itself. Method: ending the first entry finishes the second one (as
+        // a normal hang-up racing the sweep would); only the first is counted and ended.
+        val target = TelecomRegistrations(
+            scope = CoroutineScope(registrationsJob + testDispatcher),
+            endDispatcher = testDispatcher,
+        )
+        val firstKey = Any()
+        val secondKey = Any()
+        val endedKeys = mutableListOf<Any>()
+        target.trackLive(firstKey, "default:call-id") {
+            endedKeys += firstKey
+            target.untrackLive(secondKey)
+        }
+        target.trackLive(secondKey, "default:call-id") { endedKeys += secondKey }
+
+        assertEquals(1, target.endLive("default:call-id"))
+        assertEquals(listOf(firstKey), endedKeys)
+        assertEquals(emptyList(), target.liveCids.value)
+        assertEquals(0, target.endLive("default:call-id"))
+    }
 }

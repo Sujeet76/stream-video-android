@@ -98,24 +98,38 @@ internal class TelecomRegistrations(
         }
     }
 
-    /** The registration under [key] ended or is over. Safe to call more than once. */
-    fun untrackLive(key: Any) {
-        synchronized(lock) {
-            if (live.remove(key) != null) publishLiveCids()
-        }
+    /**
+     * The registration under [key] ended or is over. Safe to call more than once: true only for
+     * the call that took it out of the list.
+     */
+    fun untrackLive(key: Any): Boolean = synchronized(lock) {
+        val removed = live.remove(key) != null
+        if (removed) publishLiveCids()
+        removed
     }
 
     /**
      * Ends every live registration for [cid], as leaving the call does: each disconnects its
      * Telecom call (at once, or as soon as Telecom creates it), bounded as a leave is. Returns
-     * how many were ended; 0 when none is live.
+     * how many this call ended; 0 when none is live. A registration that ends or finishes by
+     * itself meanwhile is neither ended again nor counted.
      */
     fun endLive(cid: String): Int {
-        val ends = synchronized(lock) { live.values.filter { it.cid == cid }.map { it.end } }
+        val matching = synchronized(lock) {
+            live.entries.filter { it.value.cid == cid }.map { it.key to it.value.end }
+        }
         // Outside the lock: ending takes the repository's lock, which is held around trackLive.
-        if (ends.isNotEmpty()) logger.w { "[endLive] ending ${ends.size} registration(s) of $cid" }
-        ends.forEach { it() }
-        return ends.size
+        // Each is taken out of the list first; one already gone ended or finished by itself.
+        var endedCount = 0
+        for ((key, end) in matching) {
+            if (untrackLive(key)) {
+                end()
+                endedCount++
+            }
+        }
+        check(endedCount <= matching.size) { "Ended more registrations than were live" }
+        if (endedCount > 0) logger.w { "[endLive] ended $endedCount registration(s) of $cid" }
+        return endedCount
     }
 
     private fun publishLiveCids() {
