@@ -59,7 +59,11 @@ internal class TelecomRegistrations(
     private val logger by taggedLogger("TelecomRegistrations")
     private val lock = Any()
 
-    /** Registrations ended and not yet over, by their completion job. Guarded by [lock]. */
+    /**
+     * Registrations ended and not yet over, by their completion job. Guarded by [lock]. Bounded
+     * in time: each leaves within core-telecom's 5 s add-call timeout, or once its disconnect is
+     * answered or given up (JetpackTelecomRepository.DISCONNECT_TIMEOUT_MS_MAX).
+     */
     private val ending = LinkedHashSet<Job>()
 
     /**
@@ -68,11 +72,6 @@ internal class TelecomRegistrations(
      */
     fun trackEnding(done: Job) {
         synchronized(lock) {
-            if (ending.size >= ENDING_COUNT_WARN) {
-                // Each one ends within core-telecom's add-call timeout, or when Telecom answers
-                // the disconnect: this many means Telecom stopped answering.
-                logger.w { "[trackEnding] ${ending.size} registrations are still ending" }
-            }
             ending.add(done)
         }
         // Runs at once when it is already done, removing what was just added.
@@ -84,8 +83,11 @@ internal class TelecomRegistrations(
     /**
      * Waits, at most [ENDING_WAIT_MS_MAX], for the registrations that are ending to be over, so a
      * redial does not ask Telecom for a second connection while the first one is still pending.
-     * Past that the new registration goes ahead: it must not be lost to a slow Telecom. [except]
-     * is the caller's own completion job, which is tracked when it is ended while it waits.
+     * Past that the new registration goes ahead: it must not be lost to a slow Telecom. Then two
+     * connection requests can be pending at once, and core-telecom 1.0.1 may pair them with each
+     * other's attributes; nothing leaks (each gets an owner, the ended one is disconnected).
+     * [except] is the caller's own completion job, which is tracked when it is ended while it
+     * waits.
      */
     suspend fun awaitEnding(except: Job) {
         val jobs = synchronized(lock) { ending.filter { it !== except } }
@@ -100,9 +102,6 @@ internal class TelecomRegistrations(
     internal companion object {
         /** How long a new registration waits for the ones that are ending. */
         const val ENDING_WAIT_MS_MAX = 1_000L
-
-        /** Ending registrations past which something is wrong with Telecom. */
-        const val ENDING_COUNT_WARN = 8
 
         /** The one instance of the process. */
         val process: TelecomRegistrations by lazy {

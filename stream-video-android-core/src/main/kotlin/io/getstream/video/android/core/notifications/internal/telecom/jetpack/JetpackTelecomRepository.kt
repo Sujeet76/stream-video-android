@@ -34,12 +34,16 @@ import io.getstream.video.android.model.StreamCallId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CompletableJob
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -48,6 +52,8 @@ import kotlinx.coroutines.flow.consumeAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.CoroutineContext
@@ -120,6 +126,13 @@ internal class JetpackTelecomRepository(
         /** Telecom's id of the call once it exists: the [currentCall] states this one owns. */
         @Volatile
         var telecomCallId: ParcelUuid? = null
+
+        /**
+         * The job running `addCall`, once it runs. Cancelled when Telecom does not answer a
+         * disconnect, so the registration does not stay pinned for the process's life.
+         */
+        @Volatile
+        var telecomJob: Job? = null
 
         /**
          * Whether the Telecom part was launched; it then finishes the registration itself. Read
@@ -335,7 +348,16 @@ internal class JetpackTelecomRepository(
         }
         registration.telecomPartLaunched = true
         telecomPart.invokeOnCompletion { finishRegistration(registration) }
-        return telecomPart.await()
+        return try {
+            telecomPart.await()
+        } catch (ex: CancellationException) {
+            // Our own cancellation goes on to registerCall, which ends the registration.
+            currentCoroutineContext().ensureActive()
+            // Only the Telecom part was cancelled (a disconnect Telecom never answered): over,
+            // with nothing to report.
+            logger.w { "[runRegistration] the Telecom part was cancelled: ${ex.message}" }
+            null
+        }
     }
 
     private fun callAttributes(
@@ -380,12 +402,24 @@ internal class JetpackTelecomRepository(
             return null
         }
 
-        // Creates a channel to send actions to the call scope.
+        // Creates a channel to send actions to the call scope. A full channel refuses the action
+        // (processAction uses trySend and reports it), as Channel.BUFFERED did.
         val actionSource = Channel<TelecomCallAction>(
-            capacity = Channel.BUFFERED,
+            capacity = ACTION_COUNT_MAX,
+            onBufferOverflow = BufferOverflow.SUSPEND,
         )
-        // The registration's job: what is launched here is cancelled once addCall returns.
-        val children = CoroutineScope(currentCoroutineContext())
+        val telecomJob = currentCoroutineContext().job
+        registration.telecomJob = telecomJob
+        // Under the registration's job, so all of it is cancelled once addCall returns, but
+        // supervised: a collector that throws must not cancel addCall (the call would leak as
+        // in path B) nor the coroutine that disconnects the call once it is left.
+        val children = CoroutineScope(
+            currentCoroutineContext() +
+                SupervisorJob(parent = telecomJob) +
+                CoroutineExceptionHandler { _, error ->
+                    logger.e(error) { "[registerCall] a call coroutine failed: ${error.message}" }
+                },
+        )
         // Register the call and handle actions in the scope
         try {
             logger.d { "[registerCall] addCall" }
@@ -424,7 +458,7 @@ internal class JetpackTelecomRepository(
         onRegistered: () -> Unit,
     ) {
         val controlScope = this
-        children.launch(registrations.endDispatcher) {
+        children.launch {
             registration.ended.await()
             logger.i { "[onTelecomCallReady] the call was left; disconnecting it from Telecom" }
             controlScope.disconnectOnce(registration, DisconnectCause(DisconnectCause.LOCAL))
@@ -455,6 +489,14 @@ internal class JetpackTelecomRepository(
         )
         logger.d { "[registerCall] _currentCall set to Registered" }
         onRegistered()
+        if (registration.isEnded) {
+            // Left between the check above and here. The call is disconnected all the same; take
+            // back the published state. What onRegistered did stays done: the caller's leave
+            // undoes it (a microsecond window, not worth a hook into every caller).
+            logger.i { "[onTelecomCallReady] left while it was published; taking it back" }
+            clearOwnCall(registration)
+            return
+        }
         children.launch {
             currentCallEndpoint.collect {
                 updateOwnCall(registration) { copy(currentCallEndpoint = it) }
@@ -528,7 +570,10 @@ internal class JetpackTelecomRepository(
                         }
 
                         is CallControlResult.Error -> {
-                            logger.d { "[processCallActions] CallControlResult.Error errorCode: ${result.errorCode}" }
+                            logger.d {
+                                "[processCallActions] CallControlResult.Error " +
+                                    "errorCode: ${result.errorCode}"
+                            }
                             updateOwnCall(registration) {
                                 copy(errorCode = result.errorCode)
                             }
@@ -585,7 +630,12 @@ internal class JetpackTelecomRepository(
     ) {
         logger.d { "[doSwitchEndpoint], action: $action" }
         // TODO once availableCallEndpoints is a state flow we can just get the value
-        val endpoints = (_currentCall.value as TelecomCall.Registered).availableCallEndpoints
+        val call = _currentCall.value as? TelecomCall.Registered
+        if (call == null) {
+            logger.w { "[doSwitchEndpoint] the call is no longer registered; ignored" }
+            return
+        }
+        val endpoints = call.availableCallEndpoints
 
         // Switch to the given endpoint or fallback to the best possible one.
         val newEndpoint = endpoints.firstOrNull { it.identifier == action.endpointId }
@@ -594,10 +644,14 @@ internal class JetpackTelecomRepository(
             requestEndpointChange(newEndpoint).also {
                 when (it) {
                     is CallControlResult.Success -> {
-                        logger.d { "[doSwitchEndpoint] Endpoint ${newEndpoint.name} changed successfully: $it " }
+                        logger.d {
+                            "[doSwitchEndpoint] Endpoint ${newEndpoint.name} changed: $it"
+                        }
                     }
                     is CallControlResult.Error -> {
-                        logger.w { "[doSwitchEndpoint] Endpoint ${newEndpoint.name} changed with error: $it " }
+                        logger.w {
+                            "[doSwitchEndpoint] Endpoint ${newEndpoint.name} not changed: $it"
+                        }
                     }
                 }
             }
@@ -608,6 +662,12 @@ internal class JetpackTelecomRepository(
      * Disconnects [registration]'s Telecom call unless someone already has: a Disconnect action
      * and the ended signal both arrive on a hang-up, and Telecom's own disconnect callback has
      * core-telecom disconnect the Connection itself.
+     *
+     * Always on [TelecomRegistrations.endDispatcher], so no disconnect lands before Telecom's
+     * `createConnection` has returned the Connection. Bounded by [DISCONNECT_TIMEOUT_MS_MAX]:
+     * from Android 14 core-telecom waits for the platform's answer with no timeout, and a
+     * platform that never answers would pin the registration (and the Call its callbacks hold)
+     * for the process's life. Past it the registration's job is cancelled.
      */
     private suspend fun CallControlScope.disconnectOnce(
         registration: Registration,
@@ -617,7 +677,16 @@ internal class JetpackTelecomRepository(
             logger.d { "[disconnectOnce] already disconnected" }
             return
         }
-        val result = disconnect(cause)
+        val result = withTimeoutOrNull(DISCONNECT_TIMEOUT_MS_MAX) {
+            withContext(registrations.endDispatcher) { disconnect(cause) }
+        }
+        if (result == null) {
+            logger.w { "[disconnectOnce] Telecom did not answer; ending the registration" }
+            val telecomJob = registration.telecomJob
+            checkNotNull(telecomJob) { "A disconnect before addCall ran" }
+            telecomJob.cancel()
+            return
+        }
         logger.d { "[disconnectOnce] cause: ${cause.code}, result: $result" }
         updateOwnCall(registration) {
             TelecomCall.Unregistered(id, callAttributes, cause)
@@ -716,6 +785,12 @@ internal class JetpackTelecomRepository(
     }
 
     internal companion object {
+        /** Actions waiting for the call's collector; more are refused. Channel.BUFFERED's size. */
+        const val ACTION_COUNT_MAX = 64
+
+        /** core-telecom's own bound on a platform callback (CallSession, Android 14+). */
+        const val DISCONNECT_TIMEOUT_MS_MAX = 5_000L
+
         /**
          * What [CallControlScope.answer] is given for [callType]. From Android 14 core-telecom
          * hands it to the platform's CallControl, which takes the call type. Below that,
@@ -726,7 +801,8 @@ internal class JetpackTelecomRepository(
          */
         fun answerArgument(callType: Int, sdkInt: Int): Int = when {
             sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> callType
-            callType == CallAttributesCompat.CALL_TYPE_VIDEO_CALL -> VideoProfile.STATE_BIDIRECTIONAL
+            callType == CallAttributesCompat.CALL_TYPE_VIDEO_CALL ->
+                VideoProfile.STATE_BIDIRECTIONAL
             else -> VideoProfile.STATE_AUDIO_ONLY
         }
     }

@@ -23,6 +23,7 @@ import android.telecom.DisconnectCause
 import androidx.core.telecom.CallAttributesCompat
 import androidx.core.telecom.CallControlResult
 import androidx.core.telecom.CallControlScope
+import androidx.core.telecom.CallException
 import androidx.core.telecom.CallsManager
 import io.getstream.video.android.core.notifications.internal.telecom.IncomingCallTelecomAction
 import io.getstream.video.android.model.StreamCallId
@@ -34,11 +35,13 @@ import io.mockk.slot
 import io.mockk.verify
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
@@ -55,10 +58,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.util.UUID
+import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -85,11 +88,13 @@ class JetpackTelecomRepositoryTest {
         repository = newRepository()
     }
 
-    private fun newRepository() = JetpackTelecomRepository(
+    private fun newRepository(
+        target: TelecomRegistrations = registrations,
+    ) = JetpackTelecomRepository(
         callsManager = callsManager,
         callId = StreamCallId("default", "call-id"),
         incomingCallTelecomAction = incomingCallTelecomAction,
-        registrations = registrations,
+        registrations = target,
     )
 
     @Test
@@ -348,27 +353,30 @@ class JetpackTelecomRepositoryTest {
         }
 
     @Test
-    fun `registerCall rethrows coroutine cancellation without reporting failure`() = runTest(
+    fun `a cancelled Telecom part ends the registration without reporting failure`() = runTest(
         testDispatcher,
     ) {
+        // Goal: the Telecom part runs in its own job; its cancellation (a disconnect Telecom
+        // never answered) is not the caller's, and is no failure to fall back from. Method:
+        // addCall throws a CancellationException while the caller is active.
         val cancellation = CancellationException("test cancelled")
         coEvery {
             callsManager.addCall(any(), any(), any(), any(), any(), any())
         } throws cancellation
         val onException = mockk<(Exception) -> Unit>(relaxed = true)
 
-        assertFailsWith<CancellationException> {
-            repository.registerCall(
-                "Caller",
-                Uri.parse("stream:call-id"),
-                true,
-                false,
-                onRegistered = {},
-                onException = onException,
-            )
-        }
+        repository.registerCall(
+            "Caller",
+            Uri.parse("stream:call-id"),
+            true,
+            false,
+            onRegistered = {},
+            onException = onException,
+        )
 
         verify(exactly = 0) { onException(any()) }
+        assertFalse(repository.registering.value)
+        assertNoRegistrationLeft()
     }
 
     // ---------------------------------------------------------------------------------------
@@ -378,7 +386,14 @@ class JetpackTelecomRepositoryTest {
     // context (as CallSessionLegacy does) and returns only once the call is disconnected.
     // ---------------------------------------------------------------------------------------
 
-    private inner class FakeTelecomCall {
+    private inner class FakeTelecomCall(
+        mutedStates: Flow<Boolean> = flow { awaitCancellation() },
+        /** What core-telecom's disconnect does; by default it ends the session at once. */
+        disconnectAnswer: suspend FakeTelecomCall.() -> CallControlResult = {
+            sessionOver.complete(Unit)
+            CallControlResult.Success()
+        },
+    ) {
         val connectionCreated = CompletableDeferred<Unit>()
         val sessionOver = CompletableDeferred<Unit>()
         var addCallCount = 0
@@ -389,11 +404,8 @@ class JetpackTelecomRepositoryTest {
             every { getCallId() } returns ParcelUuid(UUID.randomUUID())
             every { currentCallEndpoint } returns flow { awaitCancellation() }
             every { availableEndpoints } returns flow { awaitCancellation() }
-            every { isMuted } returns flow { awaitCancellation() }
-            coEvery { disconnect(any()) } coAnswers {
-                sessionOver.complete(Unit)
-                CallControlResult.Success()
-            }
+            every { isMuted } returns mutedStates
+            coEvery { disconnect(any()) } coAnswers { disconnectAnswer() }
         }
 
         suspend fun addCall(
@@ -716,6 +728,186 @@ class JetpackTelecomRepositoryTest {
         coVerify(exactly = 0) { second.controlScope.disconnect(any()) }
         redial.end()
         advanceUntilIdle()
+        assertNoRegistrationLeft()
+    }
+
+    /** A main thread that runs nothing until the test lets it (still in createConnection). */
+    private class HeldDispatcher : CoroutineDispatcher() {
+        private val tasks = ArrayDeque<Runnable>()
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            tasks.addLast(block)
+        }
+
+        fun runAll() {
+            while (tasks.isNotEmpty()) tasks.removeFirst().run()
+        }
+    }
+
+    @Test
+    fun `a collector that throws neither leaks the call nor stops its disconnect`() =
+        runTest(testDispatcher) {
+            // Goal: one call coroutine failing must not cancel addCall (path B again) nor the
+            // coroutine that disconnects a left call, and must not surface from registerCall.
+            // Method: the mute collector throws while registered; then leave.
+            val telecomCall = FakeTelecomCall(
+                mutedStates = flow { throw IllegalStateException("collector failed") },
+            )
+            telecomCall.connectionCreated.complete(Unit)
+            fakeTelecom(telecomCall)
+            val onException = mockk<(Exception) -> Unit>(relaxed = true)
+            val job = launchRegistration(onException = onException)
+            runCurrent()
+            assertTrue(repository.currentCall.value is TelecomCall.Registered)
+            assertFalse(telecomCall.sessionOver.isCompleted)
+
+            repository.end()
+            advanceUntilIdle()
+
+            coVerify(exactly = 1) { telecomCall.controlScope.disconnect(any()) }
+            assertTrue(job.isCompleted)
+            assertFalse(job.isCancelled)
+            verify(exactly = 0) { onException(any()) }
+            assertNoRegistrationLeft()
+        }
+
+    @Test
+    fun `a disconnect Telecom never answers is given up after the limit`() =
+        runTest(testDispatcher) {
+            // Goal: from Android 14 core-telecom waits for the platform's answer with no bound;
+            // a registration must not stay pinned (and make every redial wait). Method: the
+            // disconnect never returns; the registration is over just after the limit.
+            val telecomCall = FakeTelecomCall(disconnectAnswer = { awaitCancellation() })
+            telecomCall.connectionCreated.complete(Unit)
+            fakeTelecom(telecomCall)
+            val job = launchRegistration()
+            runCurrent()
+
+            repository.end()
+            advanceTimeBy(JetpackTelecomRepository.DISCONNECT_TIMEOUT_MS_MAX - 1)
+            assertTrue(registrationsJob.children.any())
+            advanceTimeBy(2)
+            runCurrent()
+
+            assertNoRegistrationLeft()
+            assertTrue(job.isCompleted)
+            assertFalse(repository.registering.value)
+        }
+
+    @Test
+    fun `a disconnect Telecom refuses still ends the registration`() = runTest(testDispatcher) {
+        // Goal: core-telecom ends the session after a disconnect whatever its result; an error
+        // must not keep the registration. Method: the disconnect returns an error.
+        val telecomCall = FakeTelecomCall(
+            disconnectAnswer = {
+                sessionOver.complete(Unit)
+                CallControlResult.Error(CallException.ERROR_UNKNOWN)
+            },
+        )
+        telecomCall.connectionCreated.complete(Unit)
+        fakeTelecom(telecomCall)
+        val job = launchRegistration()
+        runCurrent()
+
+        repository.end()
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { telecomCall.controlScope.disconnect(any()) }
+        assertTrue(job.isCompleted)
+        assertTrue(repository.currentCall.value is TelecomCall.None)
+        assertNoRegistrationLeft()
+    }
+
+    @Test
+    fun `a call left as Telecom hands it over is never published`() = runTest(testDispatcher) {
+        // Goal: a leave landing inside the addCall block, before the check, publishes nothing.
+        // Method: end from the fake's getCallId.
+        val telecomCall = FakeTelecomCall()
+        every { telecomCall.controlScope.getCallId() } answers {
+            repository.end()
+            ParcelUuid(UUID.randomUUID())
+        }
+        telecomCall.connectionCreated.complete(Unit)
+        fakeTelecom(telecomCall)
+        val states = recordStates()
+        var registered = false
+        launchRegistration(onRegistered = { registered = true })
+        advanceUntilIdle()
+
+        assertFalse(registered)
+        assertTrue(states.none { it is TelecomCall.Registered })
+        coVerify(exactly = 1) { telecomCall.controlScope.disconnect(any()) }
+        assertNoRegistrationLeft()
+    }
+
+    @Test
+    fun `a call left while it is published is taken back`() = runTest(testDispatcher) {
+        // Goal: a leave between the check and onRegistered's end does not leave the call
+        // published until the disconnect runs. Method: end from onRegistered while the end
+        // dispatcher holds the disconnect; the state is taken back before it runs.
+        val mainThread = HeldDispatcher()
+        val target = newRepository(
+            TelecomRegistrations(
+                scope = CoroutineScope(registrationsJob + testDispatcher),
+                endDispatcher = mainThread,
+            ),
+        )
+        val telecomCall = FakeTelecomCall()
+        telecomCall.connectionCreated.complete(Unit)
+        fakeTelecom(telecomCall)
+        var registered = false
+        launchRegistration(target = target, onRegistered = {
+            registered = true
+            target.end()
+        })
+        runCurrent()
+
+        assertTrue(registered)
+        coVerify(exactly = 0) { telecomCall.controlScope.disconnect(any()) }
+        assertTrue(target.currentCall.value is TelecomCall.None)
+
+        mainThread.runAll()
+        advanceUntilIdle()
+        coVerify(exactly = 1) { telecomCall.controlScope.disconnect(any()) }
+        assertNoRegistrationLeft()
+    }
+
+    @Test
+    fun `every disconnect waits for the end dispatcher`() = runTest(testDispatcher) {
+        // Goal: a disconnect never lands while Telecom is still in createConnection, whether it
+        // comes from the leave's Disconnect action or from the ended signal. Method: the end
+        // dispatcher holds its work (the main thread still busy) while the registration's
+        // dispatcher runs freely; nothing is disconnected until the end dispatcher runs.
+        val mainThread = HeldDispatcher()
+        val heldRegistrations = TelecomRegistrations(
+            scope = CoroutineScope(registrationsJob + testDispatcher),
+            endDispatcher = mainThread,
+        )
+        val target = newRepository(heldRegistrations)
+        val telecomCall = FakeTelecomCall()
+        telecomCall.connectionCreated.complete(Unit)
+        fakeTelecom(telecomCall)
+        val job = launchRegistration(target = target)
+        runCurrent()
+        val call = target.currentCall.value as TelecomCall.Registered
+
+        assertTrue(
+            call.processAction(
+                TelecomCallAction.Disconnect(
+                    DisconnectCause(DisconnectCause.LOCAL),
+                    InteractionSource.PHONE,
+                ),
+            ),
+        )
+        target.end()
+        runCurrent()
+        coVerify(exactly = 0) { telecomCall.controlScope.disconnect(any()) }
+
+        mainThread.runAll()
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { telecomCall.controlScope.disconnect(any()) }
+        assertTrue(job.isCompleted)
         assertNoRegistrationLeft()
     }
 }
