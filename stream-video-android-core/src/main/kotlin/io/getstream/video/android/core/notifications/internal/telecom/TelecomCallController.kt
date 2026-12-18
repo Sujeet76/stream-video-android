@@ -35,6 +35,10 @@ class TelecomCallController(val context: Context) {
     private val telecomHelper = TelecomHelper()
 
     fun leaveCall(call: Call) {
+        // Whatever the registration's state: one still waiting for Telecom to create the call is
+        // disconnected once it exists, and a registered one even if the call's scope is cancelled
+        // before the Disconnect action below is carried out (core-telecom leaks both otherwise).
+        call.state.jetpackTelecomRepository?.end()
         performAction(call) {
             if (it is TelecomCall.Registered) {
                 it.processAction(

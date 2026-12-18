@@ -22,9 +22,18 @@ import androidx.core.telecom.CallsManager
 import io.getstream.video.android.core.StreamVideo
 import io.getstream.video.android.core.notifications.internal.telecom.IncomingCallTelecomAction
 import io.getstream.video.android.core.notifications.internal.telecom.jetpack.JetpackTelecomRepository
+import io.getstream.video.android.core.notifications.internal.telecom.jetpack.TelecomRegistrations
 import io.getstream.video.android.model.StreamCallId
 
-internal class JetpackTelecomRepositoryProvider(private val streamVideo: StreamVideo) {
+internal class JetpackTelecomRepositoryProvider(
+    private val streamVideo: StreamVideo,
+    /**
+     * Where the registrations run, outside any call's or client's scope (core-telecom leaks a
+     * call whose `addCall` is cancelled; see [TelecomRegistrations]), and how a redial waits for
+     * the previous call to finish ending.
+     */
+    private val registrations: TelecomRegistrations = TelecomRegistrations.process,
+) {
 
     private val context = streamVideo.context.applicationContext ?: streamVideo.context
     private val registrationLock = Any()
@@ -35,7 +44,12 @@ internal class JetpackTelecomRepositoryProvider(private val streamVideo: StreamV
         val callsManager = getOrRegisterCallsManager()
         val incomingCallTelecomAction =
             IncomingCallTelecomAction(streamVideo)
-        return JetpackTelecomRepository(callsManager, callId, incomingCallTelecomAction)
+        return JetpackTelecomRepository(
+            callsManager,
+            callId,
+            incomingCallTelecomAction,
+            registrations,
+        )
     }
 
     @RequiresApi(Build.VERSION_CODES.O)
